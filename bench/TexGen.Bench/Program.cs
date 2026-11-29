@@ -2,9 +2,9 @@
 // TexGen.Bench — end-to-end conversion throughput.
 //
 //   dotnet run -c Release --project bench/TexGen.Bench -- [--sizes 1024,4096]
-//       [--formats BC1_UNORM,BC7_UNORM] [--iters 5] [--mips] [--cpu] [--image path]
+//       [--formats BC1_UNORM,BC7_UNORM] [--iters 5] [--mips] [--cpu] [--adapter N] [--image path]
 //
-// For every format: one cold Convert (includes ILGPU kernel compilation), then
+// For every format: one cold Convert (includes Vulkan pipeline creation), then
 // --iters warm Converts timed end-to-end (upload -> resize/mips -> encode -> download).
 // Reports median milliseconds and megapixels/second of source image.
 //-------------------------------------------------------------------------------------
@@ -22,6 +22,7 @@ var formats = new List<DxgiFormat>
 int iters = 5;
 bool mips = false, cpu = false, quick = false, threeSubsets = false;
 string? imagePath = null;
+int? adapter = null;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -32,6 +33,7 @@ for (int i = 0; i < args.Length; i++)
         case "--iters": iters = int.Parse(args[++i]); break;
         case "--mips": mips = true; break;
         case "--cpu": cpu = true; break;
+        case "--adapter": adapter = int.Parse(args[++i]); break;
         case "--quick": quick = true; break;
         case "--3subsets": threeSubsets = true; break;
         case "--image": imagePath = args[++i]; break;
@@ -39,7 +41,7 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 
-using var device = GpuDevice.Create(cpu ? GpuBackend.Cpu : GpuBackend.Auto);
+using var device = GpuDevice.Create(cpu ? GpuBackend.Cpu : adapter is null ? GpuBackend.Auto : GpuBackend.Vulkan, adapter);
 Console.WriteLine($"Device: {device.Description}");
 Console.WriteLine($"CPU codec SIMD: {TexGen.Cpu.Bc67Simd.Level} (hardware: {TexGen.Cpu.Bc67Simd.Hardware}, Vector<T> = {System.Numerics.Vector<int>.Count * 32} bits)");
 Console.WriteLine($"Mips: {(mips ? "full chain" : "base only")}, iterations: {iters}{(quick ? ", BC7 quick" : "")}{(threeSubsets ? ", BC7 3-subsets" : "")}");

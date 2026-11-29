@@ -1,50 +1,56 @@
 //-------------------------------------------------------------------------------------
 // Gpu/GpuDevice.cs
 //
-// ILGPU context + accelerator acquisition. Prefers CUDA, then OpenCL, then the ILGPU
-// CPU accelerator (which runs the very same kernels on host threads, so the whole
-// pipeline works — slowly — without a supported GPU; texconv -nogpu maps to it).
-// Kernels are compiled lazily per device and cached for the device's lifetime.
+// The device conversions run on: a Vulkan adapter, or none at all, in which case the
+// whole pipeline (resize, mips, premultiply, block compression) runs in plain C# on
+// the CPU. Vulkan covers NVIDIA, AMD and Intel on Windows and Linux, including the
+// Steam Deck and Proton, where CUDA and OpenCL often are not there.
+//
+// Encoders and pipelines are created lazily and cached for the device's lifetime.
 //-------------------------------------------------------------------------------------
 
-using ILGPU;
-using ILGPU.Runtime;
-using ILGPU.Runtime.CPU;
-using ILGPU.Runtime.Cuda;
-using ILGPU.Runtime.OpenCL;
+using TexGen.Gpu.Vulkan;
 
 namespace TexGen.Gpu;
 
 public enum GpuBackend
 {
-    /// <summary>Best available: CUDA, then OpenCL, then CPU.</summary>
+    /// <summary>The best hardware Vulkan adapter, or the CPU when there is none.</summary>
     Auto,
-    Cuda,
-    OpenCL,
-    /// <summary>ILGPU CPU accelerator (no GPU; texconv -nogpu).</summary>
+    /// <summary>A Vulkan adapter, software rasterizers (lavapipe, SwiftShader) included; throws when there is none.</summary>
+    Vulkan,
+    /// <summary>No GPU: everything runs on the CPU (texconv -nogpu).</summary>
     Cpu,
 }
 
 public sealed class GpuDevice : IDisposable
 {
-    public Context Context { get; }
-    public Accelerator Accelerator { get; }
+    internal VulkanDevice? Vulkan { get; }
 
     private BcnEncoder? _bcn;
     private Bc7Encoder? _bc7;
     private Bc6hEncoder? _bc6h;
     private ImageKernels? _image;
 
-    private GpuDevice(Context context, Accelerator accelerator)
+    private GpuDevice(VulkanDevice? vulkan)
     {
-        Context = context;
-        Accelerator = accelerator;
+        Vulkan = vulkan;
     }
 
-    /// <summary>True when running on real GPU hardware (not the CPU accelerator).</summary>
-    public bool IsHardware => Accelerator.AcceleratorType != AcceleratorType.CPU;
+    /// <summary>True when a Vulkan device is open (possibly a software one).</summary>
+    public bool HasVulkan => Vulkan is not null && FailureReason is null;
 
-    public string Name => Accelerator.Name;
+    /// <summary>True when running on real GPU hardware.</summary>
+    public bool IsHardware => HasVulkan && Vulkan!.Adapter.IsHardware;
+
+    /// <summary>Set once the GPU has failed (device lost, hang); conversions then run on the CPU.</summary>
+    public string? FailureReason { get; private set; }
+
+    public string Name => Vulkan?.Adapter.Name ?? "CPU";
+
+    public string Description => FailureReason is { } why
+        ? $"CPU (Vulkan {Vulkan!.Adapter.Name} failed: {why})"
+        : Vulkan is { } v ? $"Vulkan {v.Adapter}" : "CPU";
 
     /// <summary>
     /// Serializes pipeline work on this device: the cached encoders reuse scratch
@@ -52,72 +58,34 @@ public sealed class GpuDevice : IDisposable
     /// </summary>
     internal Lock Sync { get; } = new();
 
-    public string Description => $"{Accelerator.AcceleratorType} {Accelerator.Name}";
+    private VulkanDevice Vk => Vulkan is { } v && FailureReason is null
+        ? v
+        : throw new InvalidOperationException($"{Description}: no Vulkan device for GPU work");
 
-    internal BcnEncoder Bcn => _bcn ??= new BcnEncoder(Accelerator);
-    internal Bc7Encoder Bc7 => _bc7 ??= new Bc7Encoder(Accelerator);
-    internal Bc6hEncoder Bc6h => _bc6h ??= new Bc6hEncoder(Accelerator);
-    internal ImageKernels ImageOps => _image ??= new ImageKernels(Accelerator);
+    internal BcnEncoder Bcn => _bcn ??= new BcnEncoder(Vk);
+    internal Bc7Encoder Bc7 => _bc7 ??= new Bc7Encoder(Vk);
+    internal Bc6hEncoder Bc6h => _bc6h ??= new Bc6hEncoder(Vk);
+    internal ImageKernels ImageOps => _image ??= new ImageKernels(Vk);
+
+    /// <summary>Stop using the GPU for the rest of this device's life.</summary>
+    internal void MarkFailed(string reason) => FailureReason ??= reason;
 
     /// <summary>
-    /// Create a device. <paramref name="adapterIndex"/> selects among the hardware
-    /// adapters of the chosen backend (texconv -gpu N); ignored for the CPU backend.
+    /// Create a device. <paramref name="adapterIndex"/> selects among <see cref="ListAdapters"/>
+    /// (texconv -gpu N); null picks the best hardware adapter. Ignored for <see cref="GpuBackend.Cpu"/>.
     /// </summary>
-    public static GpuDevice Create(GpuBackend backend = GpuBackend.Auto, int adapterIndex = 0)
+    public static GpuDevice Create(GpuBackend backend = GpuBackend.Auto, int? adapterIndex = null)
     {
-        var context = Context.Create(b =>
-        {
-            b.Arrays(ArrayMode.InlineMutableStaticArrays)
-             .Optimize(OptimizationLevel.O2)
-             .EnableAlgorithms();
-            if (backend is GpuBackend.Auto or GpuBackend.Cuda) b.Cuda();
-            if (backend is GpuBackend.Auto or GpuBackend.OpenCL) b.OpenCL();
-            // 4-thread warps x 16 warps = 64-thread groups (the BC6H/BC7 group size); the
-            // default CPU device caps groups at 16 threads.
-            b.CPU(new CPUDevice(numThreadsPerWarp: 4, numWarpsPerMultiprocessor: 16,
-                numMultiprocessors: Math.Max(1, Environment.ProcessorCount / 4)));
-        });
-
-        try
-        {
-            Device? chosen = null;
-            if (backend != GpuBackend.Cpu)
-            {
-                var order = backend switch
-                {
-                    GpuBackend.Cuda => new[] { AcceleratorType.Cuda },
-                    GpuBackend.OpenCL => new[] { AcceleratorType.OpenCL },
-                    _ => new[] { AcceleratorType.Cuda, AcceleratorType.OpenCL },
-                };
-                foreach (var type in order)
-                {
-                    var devices = context.Devices.Where(d => d.AcceleratorType == type).ToList();
-                    if (devices.Count == 0) continue;
-                    if (adapterIndex < 0 || adapterIndex >= devices.Count)
-                        throw new ArgumentOutOfRangeException(nameof(adapterIndex),
-                            $"GPU adapter {adapterIndex} not found ({devices.Count} {type} adapter(s) available)");
-                    chosen = devices[adapterIndex];
-                    break;
-                }
-                if (chosen is null && backend != GpuBackend.Auto)
-                    throw new InvalidOperationException($"No {backend} GPU adapter is available");
-            }
-            chosen ??= context.Devices.First(d => d.AcceleratorType == AcceleratorType.CPU);
-            return new GpuDevice(context, chosen.CreateAccelerator(context));
-        }
-        catch
-        {
-            context.Dispose();
-            throw;
-        }
+        if (backend == GpuBackend.Cpu) return new GpuDevice(null);
+        var vulkan = VulkanDevice.Create(adapterIndex, allowSoftware: backend == GpuBackend.Vulkan);
+        if (vulkan is null && backend == GpuBackend.Vulkan)
+            throw new InvalidOperationException("No Vulkan adapter is available");
+        return new GpuDevice(vulkan);
     }
 
-    /// <summary>Describe every adapter ILGPU can see (for diagnostics / -gpu listing).</summary>
-    public static IReadOnlyList<string> ListAdapters()
-    {
-        using var context = Context.Create(b => b.Cuda().OpenCL().CPU());
-        return context.Devices.Select(d => $"{d.AcceleratorType}: {d.Name}").ToList();
-    }
+    /// <summary>Every Vulkan adapter texgen can use, best first (the -gpu index).</summary>
+    public static IReadOnlyList<string> ListAdapters() =>
+        VulkanDevice.ListAdapters().Select(a => $"{a.Index}: {a}").ToList();
 
     private static GpuDevice? _shared;
     private static readonly Lock SharedLock = new();
@@ -131,9 +99,5 @@ public sealed class GpuDevice : IDisposable
         }
     }
 
-    public void Dispose()
-    {
-        Accelerator.Dispose();
-        Context.Dispose();
-    }
+    public void Dispose() => Vulkan?.Dispose();
 }

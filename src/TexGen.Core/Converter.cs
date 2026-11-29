@@ -5,13 +5,14 @@
 //   load -> CPU transforms -> (resize) -> (generate mips) -> (premultiply)
 //        -> (convert/compress per level) -> ScratchImage
 //
-// Resize, mips, premultiply and block compression run on the GPU (ILGPU). The source
+// Resize, mips, premultiply and block compression run on the GPU (Vulkan). The source
 // is uploaded once and every stage stays device-resident; only the final encoded
 // blocks come back to the host.
 //-------------------------------------------------------------------------------------
 
 using TexGen.Cpu;
 using TexGen.Gpu;
+using TexGen.Gpu.Vulkan;
 
 namespace TexGen;
 
@@ -20,7 +21,7 @@ public enum CodecPreference
 {
     /// <summary>GPU encoders on hardware GPUs; the DirectXTex CPU codec otherwise.</summary>
     Auto,
-    /// <summary>Always the GPU (ILGPU) encoders, even on the CPU accelerator.</summary>
+    /// <summary>Always the GPU (Vulkan) encoders, even on a software device; fails without one.</summary>
     Gpu,
     /// <summary>Always the DirectXTex CPU codec (texconv's non-GPU encoders).</summary>
     Cpu,
@@ -133,9 +134,10 @@ public static class Converter
         bool srgbFilter = options.SrgbFilter ?? Dxgi.IsSrgb(src.Format);
 
         bool compressed = Dxgi.IsCompressed(format);
-        bool cpuCodec = compressed && UseCpuCodec(options, () => device ??= GpuDevice.Shared);
-        bool needGpu = wantResize || mipCount > 1 || (compressed && !cpuCodec);
-        if (!needGpu)
+        // Formats only the CPU codec implements never need the device for encoding.
+        bool cpuOnlyFormat = options.Format is DxgiFormat.BC4_SNORM or DxgiFormat.BC5_SNORM;
+        bool wantGpuEncode = compressed && !cpuOnlyFormat && options.Codec != CodecPreference.Cpu;
+        if (!(wantResize || mipCount > 1 || wantGpuEncode))
         {
             // Pure CPU path: at most a premultiply + pixel format conversion or CPU compression.
             if (options.PremultiplyAlpha) src = Transforms.PremultiplyAlpha(src);
@@ -143,20 +145,59 @@ public static class Converter
         }
 
         device ??= GpuDevice.Shared;
-        lock (device.Sync) return ConvertOnGpu(device, src, options, dstW, dstH, mipCount, srgbFilter, cpuCodec);
+        if (wantGpuEncode && options.Codec == CodecPreference.Gpu && !device.HasVulkan)
+            throw new InvalidOperationException($"Convert: the GPU codec was asked for, but there is no Vulkan device ({device.Description})");
+
+        if (device.HasVulkan)
+        {
+            // Auto mode encodes on the GPU only when it is real hardware.
+            bool cpuCodec = compressed && UseCpuCodec(options, device);
+            try
+            {
+                lock (device.Sync) return ConvertOnGpu(device, src, options, dstW, dstH, mipCount, srgbFilter, cpuCodec);
+            }
+            catch (GpuException ex) when (options.Codec != CodecPreference.Gpu)
+            {
+                // A failing GPU costs speed, not the conversion. A lost or hung one stays unused
+                // from here on; anything else (out of memory, say) is retried next time.
+                if (device.Vulkan!.IsLost) device.MarkFailed(ex.Message);
+            }
+        }
+
+        return ConvertOnCpu(src, options, dstW, dstH, mipCount, srgbFilter);
     }
 
     /// <summary>
     /// CPU codec when asked for, for formats only it implements (BC4/BC5 SNORM), or — in
-    /// Auto mode — when the device is not real GPU hardware (texconv -nogpu).
+    /// Auto mode — when the device is not real GPU hardware.
     /// </summary>
-    private static bool UseCpuCodec(ConvertOptions options, Func<GpuDevice> device) => options.Codec switch
+    private static bool UseCpuCodec(ConvertOptions options, GpuDevice device) => options.Codec switch
     {
         CodecPreference.Cpu => true,
         _ when options.Format is DxgiFormat.BC4_SNORM or DxgiFormat.BC5_SNORM => true,
         CodecPreference.Gpu => false,
-        _ => !device().IsHardware,
+        _ => !device.IsHardware,
     };
+
+    /// <summary>The whole pipeline without a GPU: resize, mips, premultiply, then the CPU codec.</summary>
+    private static ScratchImage ConvertOnCpu(Image src, ConvertOptions options,
+        int dstW, int dstH, int mipCount, bool srgbFilter)
+    {
+        var top = dstW != src.Width || dstH != src.Height ? CpuImageOps.Resize(src, dstW, dstH, srgbFilter) : src;
+        var levels = new List<Image>(mipCount) { top };
+        for (int i = 1; i < mipCount; i++)
+        {
+            var prev = levels[^1];
+            levels.Add(CpuImageOps.Resize(prev, Math.Max(1, prev.Width >> 1), Math.Max(1, prev.Height >> 1), srgbFilter));
+        }
+
+        // Premultiply after mip generation (upstream texconv's stage order).
+        if (options.PremultiplyAlpha)
+            levels = levels.Select(l => Transforms.PremultiplyAlpha(l)).ToList();
+
+        var outImages = levels.Select(l => EncodeOnCpu(l, options)).ToList();
+        return outImages.Count == 1 ? ScratchImage.From2D(outImages[0]) : ScratchImage.FromMipChain(outImages);
+    }
 
     /// <summary>Uncompressed pixel conversion or DirectXTex CPU block compression of one level.</summary>
     private static Image EncodeOnCpu(Image level, ConvertOptions options) => Dxgi.IsCompressed(options.Format)
@@ -208,7 +249,6 @@ public static class Converter
 
             foreach (var level in levels) blocks.Add(Encode(device, level, options));
             var images = blocks.Select(b => b.Download()).ToList();
-            device.Accelerator.Synchronize();
             return images.Count == 1 ? ScratchImage.From2D(images[0]) : ScratchImage.FromMipChain(images);
         }
         finally

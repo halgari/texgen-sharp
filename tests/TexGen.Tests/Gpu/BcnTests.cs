@@ -18,7 +18,7 @@ public class BcnTests(GpuFixture gpu)
         return blocks.Download();
     }
 
-    [Theory]
+    [GpuTheory]
     [InlineData(DxgiFormat.BC1_UNORM, new[] { 0, 1, 2 }, 30)]
     [InlineData(DxgiFormat.BC2_UNORM, new[] { 0, 1, 2, 3 }, 30)]
     [InlineData(DxgiFormat.BC3_UNORM, new[] { 0, 1, 2, 3 }, 30)]
@@ -34,7 +34,7 @@ public class BcnTests(GpuFixture gpu)
         Assert.True(q > min, $"{fmt}: {q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void Bc3NonMultipleOf4DoesNotCorrupt()
     {
         var src = TestImages.Gradient(30, 18);
@@ -42,7 +42,7 @@ public class BcnTests(GpuFixture gpu)
         Assert.True(q > 28, $"{q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void LargeBc1Over65535Blocks()
     {
         // 1024x1024 = 65536 blocks — the size that broke WebGPU's per-dimension dispatch cap.

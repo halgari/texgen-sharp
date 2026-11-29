@@ -18,7 +18,7 @@ public class Bc7Tests(GpuFixture gpu)
         return blocks.Download();
     }
 
-    [Fact]
+    [GpuFact]
     public void Gradient64PsnrAbove40()
     {
         var src = TestImages.Gradient(64, 64);
@@ -29,7 +29,7 @@ public class Bc7Tests(GpuFixture gpu)
         Assert.True(q > 40, $"{q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void NonMultipleOf4NoOobPsnrAbove35()
     {
         var src = TestImages.Gradient(37, 21);
@@ -37,7 +37,7 @@ public class Bc7Tests(GpuFixture gpu)
         Assert.True(q > 35, $"{q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void QuickModePsnrAbove35()
     {
         var src = TestImages.Gradient(64, 64);
@@ -45,7 +45,7 @@ public class Bc7Tests(GpuFixture gpu)
         Assert.True(q > 35, $"{q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void Use3SubsetsPsnrAbove40AndNoWorseThanDefault()
     {
         var src = TestImages.Gradient(64, 64);
@@ -56,7 +56,7 @@ public class Bc7Tests(GpuFixture gpu)
         Assert.True(q >= def - 0.05, $"3-subset {q:F2} dB vs default {def:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void NoisyImageUsesMultipleModesAndDecodesClose()
     {
         // Deterministic noise + edges exercises the partitioned modes and packing paths.
@@ -93,7 +93,7 @@ public class Bc7Tests(GpuFixture gpu)
     /// shape, so a correct encoder finds a partitioned mode that reproduces it up to
     /// endpoint quantization. Exercises the 2/3-subset search, fix-up anchors and packing.
     /// </summary>
-    [Theory]
+    [GpuTheory]
     [InlineData(2)]
     [InlineData(3)]
     public void ExactPartitionBlocksReproduceClosely(int subsets)
@@ -125,17 +125,17 @@ public class Bc7Tests(GpuFixture gpu)
         Assert.True(q > 38, $"{subsets}-subset shapes: {q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void LargeOver65535BlocksPsnrAbove40()
     {
-        // Only practical on real hardware; the CPU accelerator is too slow for 64K blocks.
+        // Only practical on real hardware; a software device is too slow for 64K blocks.
         if (!gpu.Device.IsHardware) return;
         var src = TestImages.Gradient(1024, 1024, alpha: false);
         double q = TestImages.Psnr(src, Bc7Decoder.Decode(Encode(src)), 0, 1, 2);
         Assert.True(q > 40, $"{q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void DecoderHandBuiltMode6SolidBlock()
     {
         // Mode 6: 7 mode bits (0b1000000), 7-bit RGBA endpoints, 2 p-bits, 4-bit indices.
@@ -164,7 +164,7 @@ public class Bc7Tests(GpuFixture gpu)
         }
     }
 
-    [Fact]
+    [GpuFact]
     public void DecoderReservedModeDecodesToZero()
     {
         var px = new byte[64];

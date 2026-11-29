@@ -1,0 +1,137 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "bc7_common.glsl"
+
+// Pass 1: modes 4, 5, 6 (1 subset); 16 threads per block, 4 blocks per group.
+void main()
+{
+    const int MaxUsedThread = 16;
+    int gi = int(gl_LocalInvocationIndex);
+    int blockInGroup = gi / MaxUsedThread;
+    uint blockID = p.StartBlockId + uint(int(gl_WorkGroupID.x) * (64 / MaxUsedThread) + blockInGroup);
+    int threadBase = blockInGroup * MaxUsedThread;
+    int tib = gi - threadBase;
+
+    uint blockY = blockID / p.NumBlockX;
+    uint blockX = blockID - blockY * p.NumBlockX;
+    uint baseX = blockX * 4u, baseY = blockY * 4u;
+
+    if (tib < 16) {
+        uvec4 px = loadPixel(baseX, baseY, tib);
+        sh[gi].Pixel = px;
+        sh[gi].EndPointLow = px;
+        sh[gi].EndPointHigh = px;
+    }
+    syncGroup();
+    reduceEndpoints(gi, tib);
+
+    uvec4 ep0 = sh[threadBase].EndPointLow;
+    uvec4 ep1 = sh[threadBase].EndPointHigh;
+
+    uint error = 0xFFFFFFFFu;
+    uint mode = 0u, indexSelector = 0u, rotation = 0u;
+
+    uint precX, precY;
+    if (tib < 8) {
+        if ((tib & 1) == 0) { indexSelector = 0u; precX = 2u; precY = 1u; }
+        else { indexSelector = 1u; precX = 1u; precY = 2u; }
+    } else {
+        precX = 2u;
+        precY = 2u;
+    }
+
+    if (tib < 12) {
+        if (tib < 2 || tib == 8) rotation = 0u;
+        else if (tib < 4 || tib == 9) rotation = 1u;
+        else if (tib < 6 || tib == 10) rotation = 2u;
+        else rotation = 3u;
+        ep0 = rotateCh(ep0, rotation);
+        ep1 = rotateCh(ep1, rotation);
+
+        mode = tib < 8 ? 4u : 5u;
+        compressEndpoint(mode, ep0, 0u);
+        compressEndpoint(mode, ep1, 0u);
+
+        uvec4 pixel = rotateCh(sh[threadBase].Pixel, rotation);
+        ivec4 span = ivec4(ep1) - ivec4(ep0);
+        int snsX = dot3i(span, span), snsY = span.w * span.w;
+
+        ivec4 d0 = ivec4(pixel) - ivec4(ep0);
+        ivec4 d1 = ivec4(pixel) - ivec4(ep1);
+        if (dot3i(d0, d0) > dot3i(d1, d1)) {
+            span = ivec4(-span.x, -span.y, -span.z, span.w);
+            uvec4 t = ep0;
+            ep0 = uvec4(ep1.x, ep1.y, ep1.z, t.w);
+            ep1 = uvec4(t.x, t.y, t.z, ep1.w);
+        }
+        int aw0 = int(pixel.w) - int(ep0.w), aw1 = int(pixel.w) - int(ep1.w);
+        if (aw0 * aw0 > aw1 * aw1) {
+            span.w = -span.w;
+            uint tw = ep0.w;
+            ep0.w = ep1.w;
+            ep1.w = tw;
+        }
+
+        error = 0u;
+        for (int i = 0; i < 16; i++) {
+            pixel = rotateCh(sh[threadBase + i].Pixel, rotation);
+            uint ci = stepIndex(snsX, dot3i(span, ivec4(pixel) - ivec4(ep0)), precX);
+            uint ai = stepIndex(snsY, span.w * (int(pixel.w) - int(ep0.w)), precY);
+            uint wc = tbl[uint(OffAWeight) + (precX * 16u + ci)];
+            uint wa = tbl[uint(OffAWeight) + (precY * 16u + ai)];
+            uvec4 rgb = interp(ep0, ep1, wc);
+            uvec4 pixelR = uvec4(rgb.x, rgb.y, rgb.z, ((64u - wa) * ep0.w + wa * ep1.w + 32u) >> 6);
+            uvec4 diff = rotateCh(absDiff(pixelR, pixel), rotation);
+            error += computeError(diff, p.AlphaWeight);
+        }
+    } else {
+        uint pp = uint(tib) - 12u;
+        compressEndpoint(6u, ep0, pp & 1u);
+        compressEndpoint(6u, ep1, (pp >> 1) & 1u);
+
+        uvec4 pixel = sh[threadBase].Pixel;
+        ivec4 span = ivec4(ep1) - ivec4(ep0);
+        int sns = dot4i(span, span);
+        int dp0 = dot4i(span, ivec4(pixel) - ivec4(ep0));
+        // HLSL uses dp0 >= 0 here (vs > 0 elsewhere); preserved from the C#.
+        bool doSwap = false;
+        if (sns > 0 && dp0 >= 0) {
+            precise float f = float(dp0) * 63.49999;
+            doSwap = uint(f) > uint(32 * sns);
+        }
+        if (doSwap) {
+            span = -span;
+            uvec4 t = ep0; ep0 = ep1; ep1 = t;
+        }
+
+        error = 0u;
+        for (int i = 0; i < 16; i++) {
+            pixel = sh[threadBase + i].Pixel;
+            uint ci = stepIndex(sns, dot4i(span, ivec4(pixel) - ivec4(ep0)), 0u);
+            uvec4 pixelR = interp(ep0, ep1, tbl[uint(OffAWeight) + ci]);
+            error += computeError(absDiff(pixelR, pixel), p.AlphaWeight);
+        }
+        mode = 6u;
+        rotation = pp;
+    }
+
+    sh[gi].Error = error;
+    sh[gi].Mode = mode;
+    sh[gi].IndexSelector = indexSelector;
+    sh[gi].Rotation = rotation;
+    syncGroup();
+
+    for (int step = 8; step >= 1; step >>= 1) {
+        if (tib < step && sh[gi].Error > sh[gi + step].Error) {
+            sh[gi].Error = sh[gi + step].Error;
+            sh[gi].Mode = sh[gi + step].Mode;
+            sh[gi].IndexSelector = sh[gi + step].IndexSelector;
+            sh[gi].Rotation = sh[gi + step].Rotation;
+        }
+        syncGroup();
+    }
+
+    if (tib < 1)
+        outBuf[blockID] = uvec4(sh[gi].Error, (sh[gi].IndexSelector << 31) | sh[gi].Mode, 0u, sh[gi].Rotation);
+}

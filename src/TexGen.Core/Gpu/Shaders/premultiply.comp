@@ -1,0 +1,24 @@
+// Premultiply colour by alpha in place (RGBA8), texconv -pmalpha.
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params
+{
+    uint Count;
+    uint RowStride; // threads per dispatch row (groups.x * 64)
+} p;
+
+layout(std430, set = 0, binding = 0) buffer Tex { uint tex[]; };
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.y * p.RowStride + gl_GlobalInvocationID.x;
+    if (i >= p.Count) return;
+    uint v = tex[i];
+    uint a = v >> 24;
+    float scale = float(a) / 255.0;
+    uint r = min(255u, uint(floor(float(v & 0xFFu) * scale + 0.5)));
+    uint g = min(255u, uint(floor(float((v >> 8) & 0xFFu) * scale + 0.5)));
+    uint b = min(255u, uint(floor(float((v >> 16) & 0xFFu) * scale + 0.5)));
+    tex[i] = r | (g << 8) | (b << 16) | (a << 24);
+}

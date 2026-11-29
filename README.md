@@ -5,9 +5,8 @@
 A C# / **.NET 10** port of [texconv-js](https://github.com/halgari/texconv-js), itself a
 port of Microsoft [DirectXTex](https://github.com/microsoft/DirectXTex)'s `texconv`
 texture converter. Resize, mip generation and all block compression (BC1–BC7,
-including BC6H HDR) run on the GPU through [ILGPU](https://ilgpu.net): the kernels
-are plain C#, JIT-compiled to PTX for NVIDIA (CUDA), to OpenCL for other GPUs, and
-runnable on ILGPU's CPU accelerator when no GPU is available.
+including BC6H HDR) run on the GPU through Vulkan compute (GLSL shaders compiled to
+SPIR-V), and in plain C# when there is no GPU.
 
 The BC6H/BC7 encoders are faithful ports of DirectXTex's `BC6HEncode.hlsl` /
 `BC7Encode.hlsl` DirectCompute shaders (via texconv-js's WGSL translation),
@@ -36,7 +35,7 @@ Library use:
 using TexGen;
 using TexGen.Gpu;
 
-using var gpu = GpuDevice.Create();                 // CUDA -> OpenCL -> CPU
+using var gpu = GpuDevice.Create();                 // best Vulkan adapter, else CPU
 var image = ImageIO.Load("albedo.png");             // RGBA8 (sRGB color-managed)
 var dds = Converter.Convert(image, new ConvertOptions
 {
@@ -50,9 +49,11 @@ File.WriteAllBytes("albedo.dds", Dds.Write(dds));
 ## Requirements
 
 - .NET 10 SDK
-- For GPU acceleration: an NVIDIA GPU with a current driver (CUDA; no CUDA
-  toolkit needed, ILGPU emits PTX directly), or an OpenCL 2.0+ device.
-  Without one, compression uses the DirectXTex CPU codec (`-nogpu` forces it).
+- For GPU acceleration: any GPU with a Vulkan 1.1 driver and `VK_KHR_push_descriptor`
+  (NVIDIA, AMD and Intel drivers on Windows and Linux, the Steam Deck included).
+  Without one, the whole conversion runs on the CPU (`-nogpu` forces it).
+- Building needs no shader compiler: the SPIR-V is checked in. After editing a shader,
+  run `src/TexGen.Core/Gpu/Shaders/compile.sh` (needs `glslc` and `spirv-val`).
 
 ## Formats
 
@@ -68,7 +69,7 @@ File.WriteAllBytes("albedo.dds", Dds.Write(dds));
 | Flag | Meaning |
 |------|---------|
 | `-f <fmt>` | output format (DXGI names, `DXGI_FORMAT_` prefix optional; aliases `DXT1`–`DXT5`, `BPTC`, `BPTC_FLOAT`, `RGBA`, `BGRA`, `BGR`, `FP16`, `FP32`) |
-| `-w` / `-h` | resize width / height (GPU box filter) |
+| `-w` / `-h` | resize width / height (box filter) |
 | `-m <n>` | mip levels (`0` = full chain) |
 | `-if <filter>` | accepted; POINT/LINEAR/BOX/FANT map to the (sRGB-aware) box filter, others warn |
 | `-srgb` / `-srgbi` / `-srgbo` | input is sRGB (filtering) / output tagged `_SRGB` / both |
@@ -84,7 +85,7 @@ File.WriteAllBytes("albedo.dds", Dds.Write(dds));
 | `-y` | overwrite existing outputs (otherwise an error, like texconv) |
 | `-r` | recursive wildcard search |
 | `-flist <file>` | read input paths from a text file (`#` comments allowed) |
-| `-gpu <n>` / `-nogpu` | select the GPU adapter / use the DirectXTex CPU codec |
+| `-gpu <n>` / `-nogpu` | select the Vulkan adapter / do everything on the CPU |
 | `-nologo`, `-timing` | suppress banner / print processing time |
 
 Other texconv flags (`-nmap`, `-wicq`, `-nits`, `-fl`, `-dx9`, …) are accepted, their
@@ -93,35 +94,30 @@ values consumed, and reported as ignored warnings. Both `-flag` and `/flag`, and
 
 ## Performance
 
-End-to-end `Converter.Convert` time (upload → encode → download, excluding file I/O) on an
-**NVIDIA RTX 5090** (CUDA), for a noisy photo-like test image, median of 5 runs
-(`bench/TexGen.Bench`):
+End-to-end `Converter.Convert` time for a 2048² image with its full mip chain
+(`bench/TexGen.Bench --mips`):
 
-| Format | 1024² | 4096² | 8192² | 4096² + full mip chain |
-|---|---|---|---|---|
-| BC1 | 0.5 ms | 5.1 ms | 17.6 ms (3.8 GPix/s) | 6.9 ms |
-| BC3 | 0.7 ms | 7.4 ms | 26.9 ms | 11.1 ms |
-| BC4 | 0.6 ms | 6.6 ms | 22.0 ms | 9.9 ms |
-| BC5 | 0.8 ms | 8.0 ms | 30.4 ms | 12.9 ms |
-| BC7 | 3.8 ms | 58.7 ms | 236 ms (284 MPix/s) | 81.9 ms |
-| BC7 `-bc q` | | 8.5 ms | | |
-| BC7 `-bc x` | | 87.7 ms | | |
-| BC6H (UF16) | 6.3 ms | 78.4 ms | 298 ms | 99.5 ms |
+| Device | BC1 | BC7 |
+|---|---|---|
+| NVIDIA RTX 5090 | 8 ms | 28 ms |
+| Intel Arc Pro B60 | 10 ms | 177 ms |
+| AMD Radeon 610M iGPU (2 CUs, RDNA2) | 6 ms | 2.9 s |
+| No GPU (16-core CPU, AVX-512) | 18 ms | 24 s |
 
-The first conversion of each encoder family pays a one-time ILGPU kernel compile
-(≈0.3 s for BC1–5, ≈0.5 s each for BC7 and BC6H). The texgen CLI converts a whole
-folder in one process, so that cost is paid once per run.
+The BC6H/BC7 encoders submit 4096 blocks at a time and wait for each batch. A driver
+resets a GPU that stays busy with one submission for about two seconds, and some then
+report success with corrupt output.
 
 Output quality, checked with Pillow's independent DDS decoder on real images: BC7
 ≈44–51 dB, BC1/BC3 ≈37 dB, BC4/BC5 ≈54 dB, BC6H ≈49 dB (PSNR).
 
 ### GPU vs CPU
 
-Without a GPU, or with `-nogpu`, compression uses a C# port of **DirectXTex's CPU codec**
+Without a GPU, or with `-nogpu`, resize, mips and premultiply run in plain C# and compression uses a C# port of **DirectXTex's CPU codec**
 (`BC.cpp`, `BC4BC5.cpp`, `BC6HBC7.cpp` — texconv's own non-GPU encoders). The BC6H/BC7
 port was verified byte-identical to natively compiled DirectXTex over ~80k blocks.
 Blocks are encoded in parallel on all cores. Same image, RTX 5090 vs 32-core CPU,
-end-to-end:
+end-to-end (measured with the earlier CUDA kernels):
 
 | Format | Size | GPU | CPU codec | GPU speedup |
 |---|---|---|---|---|
@@ -151,10 +147,6 @@ codec also adds BC4/BC5 **SNORM**, texconv's `-bc d` (dither) / `-bc u` (uniform
 weighting), and `-at` (BC1 alpha threshold). Select it explicitly with
 `ConvertOptions.Codec = CodecPreference.Cpu`.
 
-The GPU kernels themselves can also run on ILGPU's CPU accelerator, which CI uses to
-test them without a GPU. That mode emulates GPU barriers with OS threads, so it is
-only for testing.
-
 Run the benchmark yourself:
 
 ```bash
@@ -173,14 +165,16 @@ dotnet run -c Release --project bench/TexGen.Bench -- --formats BC7_UNORM --quic
 - The BC6H/BC7 kernels read texels byte-exactly with edge clamping. EncodeBlock gains
   one barrier that the HLSL omitted (it relied on warp lockstep).
 - Image decoding uses SkiaSharp rather than the browser, so AVIF/HEIC input depends on
-  the platform's Skia build. The OpenCL path is untested; development used CUDA.
+  the platform's Skia build. The GPU path is Vulkan compute (GLSL), so one build covers every vendor.
 
 ## Develop
 
 ```bash
 dotnet build
-dotnet test                          # GPU tests use the best available accelerator
-TEXGEN_BACKEND=cpu dotnet test       # same tests on the ILGPU CPU accelerator
+dotnet test                          # GPU tests use the best Vulkan device, and skip without one
+TEXGEN_ADAPTER=1 dotnet test         # another adapter
+TEXGEN_BACKEND=cpu dotnet test       # skip the GPU tests
+TEXGEN_VULKAN_VALIDATION=1 dotnet test   # with the Khronos validation layer, if installed
 ```
 
 GPU tests verify the encoders by compressing synthetic images, decoding with the CPU
@@ -202,9 +196,11 @@ src/TexGen.Core/
   TexconvArgs.cs   texconv command-line parser
   Decoders/        CPU reference decoders: BC1–5, BC6H, BC7
   Cpu/             DirectXTex CPU codec port (BC1–5, BC6H, BC7) + parallel block driver
-  Gpu/             ILGPU device selection, device-resident textures, kernels:
+  Gpu/             device selection, device-resident textures, encoder hosts:
                    ImageKernels (resize/mips/premultiply), BcnEncoder (BC1–5),
                    Bc7Encoder, Bc6hEncoder
+  Gpu/Vulkan/      the Vulkan compute layer (VulkanDevice)
+  Gpu/Shaders/     GLSL compute shaders, compile.sh, and the checked-in SPIR-V (spv/)
 src/TexGen.Cli/    texgen executable (texconv-compatible front end)
 bench/             throughput benchmark
 tests/             xUnit tests (CPU unit tests + GPU integration tests)

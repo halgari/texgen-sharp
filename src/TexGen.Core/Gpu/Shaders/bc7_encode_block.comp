@@ -1,0 +1,382 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "bc7_common.glsl"
+
+// Accessors relative to the block's first shared slot (parameter "tb").
+#define LQ(k) sh[tb + (k)].EndPointLowQ
+#define HQ(k) sh[tb + (k)].EndPointHighQ
+#define ER(k) sh[tb + (k)].Error
+#define MD(k) sh[tb + (k)].Mode
+#define ERu(i) sh[tb + int(i)].Error
+
+uvec4 blockPackage0(uint part, int tb)
+{
+    uint bx = 0x01u | ((part - 64u) << 1)
+      | ((LQ(0).x & 0xF0u) << 1) | ((HQ(0).x & 0xF0u) << 5)
+      | ((LQ(1).x & 0xF0u) << 9) | ((HQ(1).x & 0xF0u) << 13)
+      | ((LQ(2).x & 0xF0u) << 17) | ((HQ(2).x & 0xF0u) << 21)
+      | ((LQ(0).y & 0xF0u) << 25);
+    uint by = ((LQ(0).y & 0xF0u) >> 7) | ((HQ(0).y & 0xF0u) >> 3)
+      | ((LQ(1).y & 0xF0u) << 1) | ((HQ(1).y & 0xF0u) << 5)
+      | ((LQ(2).y & 0xF0u) << 9) | ((HQ(2).y & 0xF0u) << 13)
+      | ((LQ(0).z & 0xF0u) << 17) | ((HQ(0).z & 0xF0u) << 21)
+      | ((LQ(1).z & 0xF0u) << 25);
+    uint bz = ((LQ(1).z & 0xF0u) >> 7) | ((HQ(1).z & 0xF0u) >> 3)
+      | ((LQ(2).z & 0xF0u) << 1) | ((HQ(2).z & 0xF0u) << 5)
+      | ((LQ(0).x & 0x08u) << 10) | ((HQ(0).x & 0x08u) << 11)
+      | ((LQ(1).x & 0x08u) << 12) | ((HQ(1).x & 0x08u) << 13)
+      | ((LQ(2).x & 0x08u) << 14) | ((HQ(2).x & 0x08u) << 15)
+      | (ER(0) << 19);
+    uint bw = 0u;
+    uint f0 = tbl[uint(OffFixUpOrdered) + part * 2u];
+    uint f1 = tbl[uint(OffFixUpOrdered) + (part * 2u + 1u)];
+    uint i = 1u;
+    for (; i <= min(f0, 4u); i++) {
+        bz |= ERu(i) << ((i * 3u + 18u) & 31u);
+    }
+    if (f0 < 4u) {
+        bz |= ER(4) << 29;
+        i += 1u;
+    } else {
+        bw |= (ER(4) & 0x04u) >> 2;
+        for (; i <= f0; i++) {
+            bw |= ERu(i) << ((i * 3u - 14u) & 31u);
+        }
+    }
+    for (; i <= f1; i++) {
+        bw |= ERu(i) << ((i * 3u - 15u) & 31u);
+    }
+    for (; i < 16u; i++) {
+        bw |= ERu(i) << ((i * 3u - 16u) & 31u);
+    }
+    return uvec4(bx, by, bz, bw);
+}
+
+uvec4 blockPackage1(uint part, int tb)
+{
+    uint bx = 0x02u | (part << 2)
+      | ((LQ(0).x & 0xFCu) << 6) | ((HQ(0).x & 0xFCu) << 12)
+      | ((LQ(1).x & 0xFCu) << 18) | ((HQ(1).x & 0xFCu) << 24);
+    uint by = ((LQ(0).y & 0xFCu) >> 2) | ((HQ(0).y & 0xFCu) << 4)
+      | ((LQ(1).y & 0xFCu) << 10) | ((HQ(1).y & 0xFCu) << 16)
+      | ((LQ(0).z & 0xFCu) << 22) | ((HQ(0).z & 0xFCu) << 28);
+    uint bz = ((HQ(0).z & 0xFCu) >> 4) | ((LQ(1).z & 0xFCu) << 2)
+      | ((HQ(1).z & 0xFCu) << 8)
+      | ((LQ(0).x & 0x02u) << 15) | ((LQ(1).x & 0x02u) << 16)
+      | (ER(0) << 18);
+    uint bw = 0u;
+    uint f0 = tbl[uint(OffFixUpOrdered) + part * 2u];
+    if (f0 == 15u) {
+        bw = (ER(15) << 30) | (ER(14) << 27) | (ER(13) << 24) | (ER(12) << 21) | (ER(11) << 18) | (ER(10) << 15)
+          | (ER(9) << 12) | (ER(8) << 9) | (ER(7) << 6) | (ER(6) << 3) | ER(5);
+        bz |= (ER(4) << 29) | (ER(3) << 26) | (ER(2) << 23) | (ER(1) << 20) | (ER(0) << 18);
+    } else if (f0 == 2u) {
+        bw = (ER(15) << 29) | (ER(14) << 26) | (ER(13) << 23) | (ER(12) << 20) | (ER(11) << 17) | (ER(10) << 14)
+          | (ER(9) << 11) | (ER(8) << 8) | (ER(7) << 5) | (ER(6) << 2) | (ER(5) >> 1);
+        bz |= (ER(5) << 31) | (ER(4) << 28) | (ER(3) << 25) | (ER(2) << 23) | (ER(1) << 20) | (ER(0) << 18);
+    } else if (f0 == 8u) {
+        bw = (ER(15) << 29) | (ER(14) << 26) | (ER(13) << 23) | (ER(12) << 20) | (ER(11) << 17) | (ER(10) << 14)
+          | (ER(9) << 11) | (ER(8) << 9) | (ER(7) << 6) | (ER(6) << 3) | ER(5);
+        bz |= (ER(4) << 29) | (ER(3) << 26) | (ER(2) << 23) | (ER(1) << 20) | (ER(0) << 18);
+    } else {
+        bw = (ER(15) << 29) | (ER(14) << 26) | (ER(13) << 23) | (ER(12) << 20) | (ER(11) << 17) | (ER(10) << 14)
+          | (ER(9) << 11) | (ER(8) << 8) | (ER(7) << 5) | (ER(6) << 3) | ER(5);
+        bz |= (ER(4) << 29) | (ER(3) << 26) | (ER(2) << 23) | (ER(1) << 20) | (ER(0) << 18);
+    }
+    return uvec4(bx, by, bz, bw);
+}
+
+uvec4 blockPackage2(uint part, int tb)
+{
+    uint bx = 0x04u | ((part - 64u) << 3)
+      | ((LQ(0).x & 0xF8u) << 6) | ((HQ(0).x & 0xF8u) << 11)
+      | ((LQ(1).x & 0xF8u) << 16) | ((HQ(1).x & 0xF8u) << 21)
+      | ((LQ(2).x & 0xF8u) << 26);
+    uint by = ((LQ(2).x & 0xF8u) >> 6) | ((HQ(2).x & 0xF8u) >> 1)
+      | ((LQ(0).y & 0xF8u) << 4) | ((HQ(0).y & 0xF8u) << 9)
+      | ((LQ(1).y & 0xF8u) << 14) | ((HQ(1).y & 0xF8u) << 19)
+      | ((LQ(2).y & 0xF8u) << 24);
+    uint bz = ((HQ(2).y & 0xF8u) >> 3) | ((LQ(0).z & 0xF8u) << 2)
+      | ((HQ(0).z & 0xF8u) << 7) | ((LQ(1).z & 0xF8u) << 12)
+      | ((HQ(1).z & 0xF8u) << 17) | ((LQ(2).z & 0xF8u) << 22)
+      | ((HQ(2).z & 0xF8u) << 27);
+    uint bw = ((HQ(2).z & 0xF8u) >> 5) | (ER(0) << 3);
+    uint f0 = tbl[uint(OffFixUpOrdered) + part * 2u];
+    uint f1 = tbl[uint(OffFixUpOrdered) + (part * 2u + 1u)];
+    uint i = 1u;
+    for (; i <= f0; i++) { bw |= ERu(i) << ((i * 2u + 2u) & 31u); }
+    for (; i <= f1; i++) { bw |= ERu(i) << ((i * 2u + 1u) & 31u); }
+    for (; i < 16u; i++) { bw |= ERu(i) << ((i * 2u) & 31u); }
+    return uvec4(bx, by, bz, bw);
+}
+
+uvec4 blockPackage3(uint part, int tb)
+{
+    uint bx = 0x08u | (part << 4)
+      | ((LQ(0).x & 0xFEu) << 9) | ((HQ(0).x & 0xFEu) << 16)
+      | ((LQ(1).x & 0xFEu) << 23) | ((HQ(1).x & 0xFEu) << 30);
+    uint by = ((HQ(1).x & 0xFEu) >> 2) | ((LQ(0).y & 0xFEu) << 5)
+      | ((HQ(0).y & 0xFEu) << 12) | ((LQ(1).y & 0xFEu) << 19)
+      | ((HQ(1).y & 0xFEu) << 26);
+    uint bz = ((HQ(1).y & 0xFEu) >> 6) | ((LQ(0).z & 0xFEu) << 1)
+      | ((HQ(0).z & 0xFEu) << 8) | ((LQ(1).z & 0xFEu) << 15)
+      | ((HQ(1).z & 0xFEu) << 22)
+      | ((LQ(0).x & 0x01u) << 30) | ((HQ(0).x & 0x01u) << 31);
+    uint bw = ((LQ(1).x & 0x01u) << 0) | ((HQ(1).x & 0x01u) << 1)
+      | (ER(0) << 2);
+    uint f0 = tbl[uint(OffFixUpOrdered) + part * 2u];
+    uint i = 1u;
+    for (; i <= f0; i++) { bw |= ERu(i) << ((i * 2u + 1u) & 31u); }
+    for (; i < 16u; i++) { bw |= ERu(i) << ((i * 2u) & 31u); }
+    return uvec4(bx, by, bz, bw);
+}
+
+uvec4 blockPackage4(uint rotation, uint index_selector, int tb)
+{
+    uint bx = 0x10u | ((rotation & 3u) << 5) | ((index_selector & 1u) << 7)
+      | ((LQ(0).x & 0xF8u) << 5) | ((HQ(0).x & 0xF8u) << 10)
+      | ((LQ(0).y & 0xF8u) << 15) | ((HQ(0).y & 0xF8u) << 20)
+      | ((LQ(0).z & 0xF8u) << 25);
+    uint by = ((LQ(0).z & 0xF8u) >> 7) | ((HQ(0).z & 0xF8u) >> 2)
+      | ((LQ(0).w & 0xFCu) << 4) | ((HQ(0).w & 0xFCu) << 10)
+      | ((ER(0) & 1u) << 18) | (ER(1) << 19) | (ER(2) << 21) | (ER(3) << 23)
+      | (ER(4) << 25) | (ER(5) << 27) | (ER(6) << 29) | (ER(7) << 31);
+    uint bz = (ER(7) >> 1) | (ER(8) << 1) | (ER(9) << 3) | (ER(10) << 5)
+      | (ER(11) << 7) | (ER(12) << 9) | (ER(13) << 11) | (ER(14) << 13)
+      | (ER(15) << 15) | ((MD(0) & 3u) << 17) | (MD(1) << 19) | (MD(2) << 22)
+      | (MD(3) << 25) | (MD(4) << 28) | (MD(5) << 31);
+    uint bw = (MD(5) >> 1) | (MD(6) << 2) | (MD(7) << 5) | (MD(8) << 8)
+      | (MD(9) << 11) | (MD(10) << 14) | (MD(11) << 17) | (MD(12) << 20)
+      | (MD(13) << 23) | (MD(14) << 26) | (MD(15) << 29);
+    return uvec4(bx, by, bz, bw);
+}
+
+uvec4 blockPackage5(uint rotation, int tb)
+{
+    uint bx = 0x20u | (rotation << 6)
+      | ((LQ(0).x & 0xFEu) << 7) | ((HQ(0).x & 0xFEu) << 14)
+      | ((LQ(0).y & 0xFEu) << 21) | ((HQ(0).y & 0xFEu) << 28);
+    uint by = ((HQ(0).y & 0xFEu) >> 4) | ((LQ(0).z & 0xFEu) << 3)
+      | ((HQ(0).z & 0xFEu) << 10) | (LQ(0).w << 18) | (HQ(0).w << 26);
+    uint bz = (HQ(0).w >> 6)
+      | (ER(0) << 2) | (ER(1) << 3) | (ER(2) << 5) | (ER(3) << 7)
+      | (ER(4) << 9) | (ER(5) << 11) | (ER(6) << 13) | (ER(7) << 15)
+      | (ER(8) << 17) | (ER(9) << 19) | (ER(10) << 21) | (ER(11) << 23)
+      | (ER(12) << 25) | (ER(13) << 27) | (ER(14) << 29) | (ER(15) << 31);
+    uint bw = (ER(15) >> 1) | (MD(0) << 1) | (MD(1) << 2) | (MD(2) << 4)
+      | (MD(3) << 6) | (MD(4) << 8) | (MD(5) << 10) | (MD(6) << 12)
+      | (MD(7) << 14) | (MD(8) << 16) | (MD(9) << 18) | (MD(10) << 20)
+      | (MD(11) << 22) | (MD(12) << 24) | (MD(13) << 26) | (MD(14) << 28)
+      | (MD(15) << 30);
+    return uvec4(bx, by, bz, bw);
+}
+
+uvec4 blockPackage6(int tb)
+{
+    uint bx = 0x40u
+      | ((LQ(0).x & 0xFEu) << 6) | ((HQ(0).x & 0xFEu) << 13)
+      | ((LQ(0).y & 0xFEu) << 20) | ((HQ(0).y & 0xFEu) << 27);
+    uint by = ((HQ(0).y & 0xFEu) >> 5) | ((LQ(0).z & 0xFEu) << 2)
+      | ((HQ(0).z & 0xFEu) << 9) | ((LQ(0).w & 0xFEu) << 16)
+      | ((HQ(0).w & 0xFEu) << 23)
+      | ((LQ(0).x & 0x01u) << 31);
+    uint bz = (HQ(0).x & 0x01u)
+      | (ER(0) << 1) | (ER(1) << 4) | (ER(2) << 8) | (ER(3) << 12)
+      | (ER(4) << 16) | (ER(5) << 20) | (ER(6) << 24) | (ER(7) << 28);
+    uint bw = (ER(8) << 0) | (ER(9) << 4) | (ER(10) << 8) | (ER(11) << 12)
+      | (ER(12) << 16) | (ER(13) << 20) | (ER(14) << 24) | (ER(15) << 28);
+    return uvec4(bx, by, bz, bw);
+}
+
+uvec4 blockPackage7(uint part, int tb)
+{
+    uint bx = 0x80u | (part << 8)
+      | ((LQ(0).x & 0xF8u) << 11) | ((HQ(0).x & 0xF8u) << 16)
+      | ((LQ(1).x & 0xF8u) << 21) | ((HQ(1).x & 0xF8u) << 26);
+    uint by = ((HQ(1).x & 0xF8u) >> 6) | ((LQ(0).y & 0xF8u) >> 1)
+      | ((HQ(0).y & 0xF8u) << 4) | ((LQ(1).y & 0xF8u) << 9)
+      | ((HQ(1).y & 0xF8u) << 14) | ((LQ(0).z & 0xF8u) << 19)
+      | ((HQ(0).z & 0xF8u) << 24);
+    uint bz = ((LQ(1).z & 0xF8u) >> 3) | ((HQ(1).z & 0xF8u) << 2)
+      | ((LQ(0).w & 0xF8u) << 7) | ((HQ(0).w & 0xF8u) << 12)
+      | ((LQ(1).w & 0xF8u) << 17) | ((HQ(1).w & 0xF8u) << 22)
+      | ((LQ(0).x & 0x04u) << 28) | ((HQ(0).x & 0x04u) << 29);
+    uint bw = ((LQ(1).x & 0x04u) >> 2) | ((HQ(1).x & 0x04u) >> 1)
+      | (ER(0) << 2);
+    uint f0 = tbl[uint(OffFixUpOrdered) + part * 2u];
+    uint i = 1u;
+    for (; i <= f0; i++) { bw |= ERu(i) << ((i * 2u + 1u) & 31u); }
+    for (; i < 16u; i++) { bw |= ERu(i) << ((i * 2u) & 31u); }
+    return uvec4(bx, by, bz, bw);
+}
+
+// Pass 4: emit the final block for the winning mode; 16 threads per block.
+void main()
+{
+    const int MaxUsedThread = 16;
+    int gi = int(gl_LocalInvocationIndex);
+    int blockInGroup = gi / MaxUsedThread;
+    uint blockID = p.StartBlockId + uint(int(gl_WorkGroupID.x) * (64 / MaxUsedThread) + blockInGroup);
+    int threadBase = blockInGroup * MaxUsedThread;
+    int tib = gi - threadBase;
+
+    uint blockY = blockID / p.NumBlockX;
+    uint blockX = blockID - blockY * p.NumBlockX;
+    uint baseX = blockX * 4u, baseY = blockY * 4u;
+
+    uvec4 best = inBuf[blockID];
+    uint mode = best.y & 0x7FFFFFFFu;
+    uint part = best.z;
+    uint indexSelector = (best.y >> 31) & 1u;
+    uint rotation = best.w;
+
+    if (tib < 16) {
+        uvec4 pixel = loadPixel(baseX, baseY, tib);
+        if (mode == 4u || mode == 5u) pixel = rotateCh(pixel, rotation);
+        sh[gi].Pixel = pixel;
+    }
+    syncGroup();
+
+    // Partition tables are only meaningful for the modes that use them.
+    uint bits = part < 64u ? tbl[uint(OffSectionBit) + part] : 0u;
+    uint bits2 = (part >= 64u && part < 128u) ? tbl[uint(OffSectionBit2) + (part - 64u)] : 0u;
+
+    uvec4 ep0 = uvec4(0xFFFFFFFFu);
+    uvec4 ep1 = uvec4(0u);
+
+    for (int ii = 2; ii >= 0; ii--) {
+        if (tib < 16) {
+            uvec4 lep0 = uvec4(0xFFFFFFFFu);
+            uvec4 lep1 = uvec4(0u);
+            uvec4 pixel = sh[gi].Pixel;
+            uint subs = (bits >> tib) & 1u;
+            uint subs2 = (bits2 >> (tib * 2)) & 3u;
+            bool take;
+            if (mode == 0u || mode == 2u) take = subs2 == uint(ii);
+            else if (mode == 1u || mode == 3u || mode == 7u) take = ii < 2 && subs == uint(ii);
+            else take = ii == 0;
+            if (take) {
+                lep0 = pixel;
+                lep1 = pixel;
+            }
+            sh[gi].EndPointLow = lep0;
+            sh[gi].EndPointHigh = lep1;
+        }
+        syncGroup();
+        reduceEndpoints(gi, tib);
+
+        if (ii == tib) {
+            ep0 = sh[threadBase].EndPointLow;
+            ep1 = sh[threadBase].EndPointHigh;
+        }
+        // Extra barrier (not in the HLSL): the next round overwrites slot threadBase.
+        syncGroup();
+    }
+
+    if (tib < 3) {
+        uint pLo, pHi;
+        if (mode == 1u) {
+            pLo = (rotation >> tib) & 1u;
+            pHi = pLo;
+        } else {
+            pLo = (rotation >> (tib * 2)) & 1u;
+            pHi = (rotation >> (tib * 2 + 1)) & 1u;
+        }
+
+        uvec4 q0 = compressEndpoint(mode, ep0, pLo);
+        uvec4 q1 = compressEndpoint(mode, ep1, pHi);
+
+        ivec4 span = ivec4(ep1) - ivec4(ep0);
+        if (mode < 4u) span.w = 0;
+
+        if (mode == 4u || mode == 5u) {
+            if (tib == 0) {
+                int snsX = dot3i(span, span), snsY = span.w * span.w;
+                uvec4 p0 = sh[threadBase].Pixel;
+                int dpX = dot3i(span, ivec4(p0) - ivec4(ep0));
+                int dpY = span.w * (int(p0.w) - int(ep0.w));
+                if (shouldSwap(snsX, dpX)) {
+                    uvec4 t = ep0;
+                    ep0 = uvec4(ep1.x, ep1.y, ep1.z, t.w);
+                    ep1 = uvec4(t.x, t.y, t.z, ep1.w);
+                    uvec4 tq = q0;
+                    q0 = uvec4(q1.x, q1.y, q1.z, tq.w);
+                    q1 = uvec4(tq.x, tq.y, tq.z, q1.w);
+                }
+                if (shouldSwap(snsY, dpY)) {
+                    uint tw = ep0.w;
+                    ep0.w = ep1.w;
+                    ep1.w = tw;
+                    uint tqw = q0.w;
+                    q0.w = q1.w;
+                    q1.w = tqw;
+                }
+            }
+        } else {
+            int pp = tib == 0 ? 0 : (tib == 1 ? int(tbl[uint(OffFixUp) + ((part & 127u) * 2u)])
+                                              : int(tbl[uint(OffFixUp) + ((part & 127u) * 2u + 1u)]));
+            int sns = dot4i(span, span);
+            int dp = dot4i(span, ivec4(sh[threadBase + pp].Pixel) - ivec4(ep0));
+            if (shouldSwap(sns, dp)) {
+                uvec4 t = ep0; ep0 = ep1; ep1 = t;
+                uvec4 tq = q0; q0 = q1; q1 = tq;
+            }
+        }
+
+        sh[gi].EndPointLow = ep0;
+        sh[gi].EndPointHigh = ep1;
+        sh[gi].EndPointLowQ = q0;
+        sh[gi].EndPointHighQ = q1;
+    }
+    syncGroup();
+
+    if (tib < 16) {
+        uint colorIndex = 0u, alphaIndex = 0u;
+
+        uint precX, precY;
+        if (mode == 0u || mode == 1u) { precX = 1u; precY = 1u; }
+        else if (mode == 6u) { precX = 0u; precY = 0u; }
+        else if (mode == 4u) {
+            if (indexSelector == 0u) { precX = 2u; precY = 1u; }
+            else { precX = 1u; precY = 2u; }
+        } else { precX = 2u; precY = 2u; }
+
+        int subsetIndex;
+        if (mode == 0u || mode == 2u) subsetIndex = int((bits2 >> (tib * 2)) & 3u);
+        else if (mode == 1u || mode == 3u || mode == 7u) subsetIndex = int((bits >> tib) & 1u);
+        else subsetIndex = 0;
+
+        uvec4 lo = sh[threadBase + subsetIndex].EndPointLow;
+        uvec4 hi = sh[threadBase + subsetIndex].EndPointHigh;
+        ivec4 span = ivec4(hi) - ivec4(lo);
+        if (mode < 4u) span.w = 0;
+
+        uvec4 px = sh[threadBase + tib].Pixel;
+        if (mode == 4u || mode == 5u) {
+            int snsX = dot3i(span, span), snsY = span.w * span.w;
+            colorIndex = stepIndex(snsX, dot3i(span, ivec4(px) - ivec4(lo)), precX);
+            alphaIndex = stepIndex(snsY, span.w * (int(px.w) - int(lo.w)), precY);
+            if (indexSelector != 0u) { uint t = colorIndex; colorIndex = alphaIndex; alphaIndex = t; }
+        } else {
+            colorIndex = stepIndex(dot4i(span, span), dot4i(span, ivec4(px) - ivec4(lo)), precX);
+        }
+
+        sh[gi].Error = colorIndex;
+        sh[gi].Mode = alphaIndex;
+    }
+    syncGroup();
+
+    if (tib == 0) {
+        uvec4 blk;
+        if (mode == 0u) blk = blockPackage0(part, threadBase);
+        else if (mode == 1u) blk = blockPackage1(part, threadBase);
+        else if (mode == 2u) blk = blockPackage2(part, threadBase);
+        else if (mode == 3u) blk = blockPackage3(part, threadBase);
+        else if (mode == 4u) blk = blockPackage4(rotation, indexSelector, threadBase);
+        else if (mode == 5u) blk = blockPackage5(rotation, threadBase);
+        else if (mode == 6u) blk = blockPackage6(threadBase);
+        else blk = blockPackage7(part, threadBase);
+        outBuf[blockID] = blk;
+    }
+}

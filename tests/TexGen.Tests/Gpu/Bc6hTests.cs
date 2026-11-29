@@ -19,7 +19,7 @@ public class Bc6hTests(GpuFixture gpu)
         return blocks.Download();
     }
 
-    [Theory]
+    [GpuTheory]
     [InlineData(DxgiFormat.BC6H_UF16)]
     [InlineData(DxgiFormat.BC6H_SF16)] // positive data through the signed format's quantization
     public void Gradient64PsnrAbove40(DxgiFormat fmt)
@@ -32,7 +32,7 @@ public class Bc6hTests(GpuFixture gpu)
         Assert.True(q > 40, $"{fmt}: {q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void Sf16ClampsNegativeInputsToZero()
     {
         // DirectXTex's DirectCompute encoder does max(pixel, 0) for BOTH formats
@@ -44,7 +44,7 @@ public class Bc6hTests(GpuFixture gpu)
         Assert.True(minBlue >= 0, $"min blue {minBlue}");
     }
 
-    [Fact]
+    [GpuFact]
     public void Uf16NonMultipleOf4NoOutOfBounds()
     {
         var src = TestImages.HdrGradient(37, 21);
@@ -54,18 +54,18 @@ public class Bc6hTests(GpuFixture gpu)
         Assert.True(q > 35, $"{q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void LargeUf16()
     {
         // 1024x1024 = 65536 blocks (past WebGPU's per-dimension dispatch cap). Slow on
-        // the CPU accelerator, so only run on real hardware.
+        // a software device, so only run on real hardware.
         if (!gpu.Device.IsHardware) return;
         var src = TestImages.HdrGradient(1024, 1024);
         double q = TestImages.PsnrHdr(src, Bc6hDecoder.Decode(Encode(src, DxgiFormat.BC6H_UF16)));
         Assert.True(q > 40, $"{q:F2} dB");
     }
 
-    [Fact]
+    [GpuFact]
     public void EncodingIsDeterministicAcrossCalls()
     {
         // Re-encoding reuses the cached ping-pong buffers; results must not depend on
@@ -81,7 +81,7 @@ public class Bc6hTests(GpuFixture gpu)
 
 public class Bc6hDecoderTests
 {
-    [Fact]
+    [GpuFact]
     public void DecodesMode11SolidBlock()
     {
         // Mode 11 (0x03, 10-bit endpoints, not transformed), UF16. Both endpoints
@@ -111,7 +111,7 @@ public class Bc6hDecoderTests
         }
     }
 
-    [Fact]
+    [GpuFact]
     public void ReservedModeDecodesToOpaqueBlack()
     {
         var block = new byte[16];

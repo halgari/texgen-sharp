@@ -3,14 +3,12 @@
 //
 // Device-resident images. A GpuTexture is either packed RGBA8 (one uint per pixel,
 // R in the low byte — the layout of an R8G8B8A8 Image's bytes) or linear RGBA32F
-// (one Float4 per pixel). The pipeline uploads the source once, then resizes,
-// generates mips, and encodes without round-tripping through host memory; only the
-// final encoded blocks are downloaded (GpuBlocks).
+// (four floats per pixel), held in a Vulkan storage buffer. The pipeline uploads the
+// source once, then resizes, generates mips, and encodes without round-tripping
+// through host memory; only the final encoded blocks are downloaded (GpuBlocks).
 //-------------------------------------------------------------------------------------
 
-using System.Runtime.InteropServices;
-using ILGPU;
-using ILGPU.Runtime;
+using TexGen.Gpu.Vulkan;
 
 namespace TexGen.Gpu;
 
@@ -22,28 +20,23 @@ public sealed class GpuTexture : IDisposable
     public DxgiFormat Format { get; }
     public bool IsFloat => Format == DxgiFormat.R32G32B32A32_FLOAT;
 
-    internal MemoryBuffer1D<uint, Stride1D.Dense>? Rgba8 { get; }
-    internal MemoryBuffer1D<Float4, Stride1D.Dense>? Rgba32F { get; }
+    internal DeviceBuffer Buffer { get; }
 
-    internal ArrayView<uint> Rgba8View => Rgba8!.View;
-    internal ArrayView<Float4> Rgba32FView => Rgba32F!.View;
+    /// <summary>Bytes of pixel data (the buffer itself may be padded).</summary>
+    internal long Bytes => (long)Width * Height * (IsFloat ? 16 : 4);
 
-    private GpuTexture(int width, int height, DxgiFormat format,
-        MemoryBuffer1D<uint, Stride1D.Dense>? rgba8, MemoryBuffer1D<Float4, Stride1D.Dense>? rgba32F)
+    private GpuTexture(int width, int height, DxgiFormat format, DeviceBuffer buffer)
     {
         Width = width;
         Height = height;
         Format = format;
-        Rgba8 = rgba8;
-        Rgba32F = rgba32F;
+        Buffer = buffer;
     }
 
-    internal static GpuTexture Allocate(Accelerator acc, int width, int height, DxgiFormat format)
+    internal static GpuTexture Allocate(VulkanDevice vk, int width, int height, DxgiFormat format)
     {
-        long n = (long)width * height;
-        return format == DxgiFormat.R32G32B32A32_FLOAT
-            ? new GpuTexture(width, height, format, null, acc.Allocate1D<Float4>(n))
-            : new GpuTexture(width, height, format, acc.Allocate1D<uint>(n), null);
+        long bytes = (long)width * height * (format == DxgiFormat.R32G32B32A32_FLOAT ? 16 : 4);
+        return new GpuTexture(width, height, format, vk.Allocate(bytes));
     }
 
     /// <summary>Upload an R8G8B8A8(_SRGB) or R32G32B32A32_FLOAT image.</summary>
@@ -51,10 +44,9 @@ public sealed class GpuTexture : IDisposable
     {
         if (!image.IsRgba8 && image.Format != DxgiFormat.R32G32B32A32_FLOAT)
             throw new ArgumentException($"GpuTexture: source must be R8G8B8A8(_SRGB) or R32G32B32A32_FLOAT; got {image.Format}");
-        var tex = Allocate(device.Accelerator, image.Width, image.Height, image.Format);
-        var bytes = image.Pixels.AsSpan(0, image.SlicePitch);
-        if (tex.IsFloat) tex.Rgba32FView.CopyFromCPU(MemoryMarshal.Cast<byte, Float4>(bytes));
-        else tex.Rgba8View.CopyFromCPU(MemoryMarshal.Cast<byte, uint>(bytes));
+        var vk = device.Vulkan ?? throw new InvalidOperationException("GpuTexture: the device has no Vulkan adapter");
+        var tex = Allocate(vk, image.Width, image.Height, image.Format);
+        tex.Buffer.Upload<byte>(image.Pixels.AsSpan(0, image.SlicePitch));
         return tex;
     }
 
@@ -62,17 +54,11 @@ public sealed class GpuTexture : IDisposable
     public Image Download()
     {
         var img = Image.Create(Format, Width, Height);
-        var bytes = img.Pixels.AsSpan(0, img.SlicePitch);
-        if (IsFloat) Rgba32FView.CopyToCPU(MemoryMarshal.Cast<byte, Float4>(bytes));
-        else Rgba8View.CopyToCPU(MemoryMarshal.Cast<byte, uint>(bytes));
+        Buffer.Download(img.Pixels.AsSpan(0, img.SlicePitch));
         return img;
     }
 
-    public void Dispose()
-    {
-        Rgba8?.Dispose();
-        Rgba32F?.Dispose();
-    }
+    public void Dispose() => Buffer.Dispose();
 }
 
 /// <summary>Encoded BC blocks still resident on the device (block-raster order).</summary>
@@ -81,9 +67,9 @@ public sealed class GpuBlocks : IDisposable
     public int Width { get; }
     public int Height { get; }
     public DxgiFormat Format { get; }
-    internal MemoryBuffer1D<uint, Stride1D.Dense> Buffer { get; }
+    internal DeviceBuffer Buffer { get; }
 
-    internal GpuBlocks(int width, int height, DxgiFormat format, MemoryBuffer1D<uint, Stride1D.Dense> buffer)
+    internal GpuBlocks(int width, int height, DxgiFormat format, DeviceBuffer buffer)
     {
         Width = width;
         Height = height;
@@ -95,8 +81,7 @@ public sealed class GpuBlocks : IDisposable
     public Image Download()
     {
         var img = Image.Create(Format, Width, Height);
-        var words = MemoryMarshal.Cast<byte, uint>(img.Pixels.AsSpan(0, img.SlicePitch));
-        ((ArrayView<uint>)Buffer.View).SubView(0, words.Length).CopyToCPU(words);
+        Buffer.Download(img.Pixels.AsSpan(0, img.SlicePitch));
         return img;
     }
 

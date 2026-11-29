@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "resize_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { vec4 src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { vec4 dst[]; };
+
+void main()
+{
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= uint(p.DstW) || y >= uint(p.DstH)) return;
+    uint x0, x1, y0, y1;
+    footprint(x, y, x0, x1, y0, y1);
+    vec4 acc = vec4(0.0);
+    for (uint sy = y0; sy < y1; sy++)
+        for (uint sx = x0; sx < x1; sx++)
+            acc += src[sy * uint(p.SrcW) + sx];
+    dst[y * uint(p.DstW) + x] = acc / float((x1 - x0) * (y1 - y0));
+}

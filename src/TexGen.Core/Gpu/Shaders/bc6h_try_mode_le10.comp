@@ -1,0 +1,132 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Pass 2: TryModeLE10 - probe two-region modes 1..10 (ModeId selects 0..9), 2 blocks/group.
+// Port of Bc6hEncoder.TryModeLE10Kernel.
+
+layout(local_size_x = 64) in;
+
+#include "bc6h_common.glsl"
+
+void main() {
+    int gi = int(gl_LocalInvocationIndex);
+    const int maxUsedThread = 32;
+    const int blockInGroupCount = 2; // ThreadGroupSize / maxUsedThread
+    int blockInGroup = gi / maxUsedThread;
+    uint blockID = p.StartBlockId + uint(int(gl_WorkGroupID.x) * blockInGroupCount + blockInGroup);
+    int threadBase = blockInGroup * maxUsedThread;
+    int threadInBlock = gi - threadBase;
+    uint format = p.Format;
+
+    if (threadInBlock < 16) {
+        vec3 px = LoadPixel(blockID, uint(threadInBlock));
+        sh[gi].Pixel = px;
+        vec3 hr = HalfRound(px);
+        sh[gi].PixelHr = hr;
+        sh[gi].PixelLum = Lum(hr);
+        sh[gi].PixelPh = StartQuantizeV(px, format);
+    }
+    groupBarrier();
+
+    // ergod mode_type 1:10 (every thread is one of the 32 partitions)
+    {
+        // find_axis
+        Ep ep0 = Ep(ivec3(INT_MAX_), ivec3(INT_MIN_));
+        Ep ep1 = Ep(ivec3(INT_MAX_), ivec3(INT_MIN_));
+        float lum0Lo = FLT_MAX_, lum0Hi = FLT_MIN_;
+        float lum1Lo = FLT_MAX_, lum1Hi = FLT_MIN_;
+
+        uint bit = TbSectionBit(uint(threadInBlock));
+        for (int i = 0; i < 16; i++) {
+            ivec3 pixelPh = sh[threadBase + i].PixelPh;
+            float pixelLum = sh[threadBase + i].PixelLum;
+            if (((bit >> uint(i)) & 1u) != 0u) {
+                if (lum1Lo > pixelLum) { ep1.Lo = pixelPh; lum1Lo = pixelLum; }
+                if (lum1Hi < pixelLum) { ep1.Hi = pixelPh; lum1Hi = pixelLum; }
+            } else {
+                if (lum0Lo > pixelLum) { ep0.Lo = pixelPh; lum0Lo = pixelLum; }
+                if (lum0Hi < pixelLum) { ep0.Hi = pixelPh; lum0Hi = pixelLum; }
+            }
+        }
+
+        // compute_index (region 0 fix-up pixel is 0; region 1 uses the partition's anchor)
+        ep0 = OrderEndpoints(ep0, sh[threadBase].PixelPh);
+        ep1 = OrderEndpoints(ep1, sh[threadBase + int(TbFixUp(uint(threadInBlock)))].PixelPh);
+        vec3 span0 = ToF(ep0.Hi - ep0.Lo);
+        vec3 span1 = ToF(ep1.Hi - ep1.Lo);
+        float norm0 = Dot3(span0, span0);
+        float norm1 = Dot3(span1, span1);
+
+        uint mode = p.ModeId;
+        uint precX = TbPrec(mode * 4u);
+        Ep q0 = QuantizeEp(ep0, precX, format);
+        Ep q1 = QuantizeEp(ep1, precX, format);
+
+        bool transformed = TbTransformed(mode) != 0u;
+        if (transformed) {
+            q0.Hi = q0.Hi - q0.Lo;
+            q1.Lo = q1.Lo - q0.Lo;
+            q1.Hi = q1.Hi - q0.Lo;
+        }
+
+        int bad0, bad1;
+        q0 = FinishQuantize0(q0, mode, bad0);
+        q1 = FinishQuantize1(q1, mode, bad1);
+
+        // start_unquantize_two
+        uint py = TbPrec(mode * 4u + 1u), pz = TbPrec(mode * 4u + 2u), pw = TbPrec(mode * 4u + 3u);
+        if (format == SignedF16) q0.Lo = SignExtendV(precX, precX, precX, q0.Lo);
+        if (format == SignedF16 || transformed) {
+            q0.Hi = SignExtendV(py, pz, pw, q0.Hi);
+            q1.Lo = SignExtendV(py, pz, pw, q1.Lo);
+            q1.Hi = SignExtendV(py, pz, pw, q1.Hi);
+        }
+        if (transformed) {
+            q0.Hi = q0.Hi + q0.Lo;
+            q1.Lo = q1.Lo + q0.Lo;
+            q1.Hi = q1.Hi + q0.Lo;
+        }
+
+        q0 = UnquantizeEp(q0, precX, format);
+        q1 = UnquantizeEp(q1, precX, format);
+
+        float error = 0.0;
+        for (int j = 0; j < 16; j++) {
+            vec3 pixelR;
+            if (((bit >> uint(j)) & 1u) != 0u) {
+                float dotProduct = Dot3(span1, ToF(sh[threadBase + j].PixelPh - ep1.Lo));
+                uint index = ProjectIndex(norm1, dotProduct, false);
+                pixelR = PaletteColor(q1.Lo, q1.Hi, TbWeight3(index), format);
+            } else {
+                float dotProduct = Dot3(span0, ToF(sh[threadBase + j].PixelPh - ep0.Lo));
+                uint index = ProjectIndex(norm0, dotProduct, false);
+                pixelR = PaletteColor(q0.Lo, q0.Hi, TbWeight3(index), format);
+            }
+            vec3 r = pixelR - sh[threadBase + j].PixelHr;
+            error += Dot3(r, r);
+        }
+        if ((bad0 | bad1) != 0) error = 1e20;
+
+        sh[gi].Error = error;
+        sh[gi].BestMode = mode + 1u; // candidateModeFlag
+        sh[gi].BestPartition = uint(threadInBlock);
+    }
+    groupBarrier();
+
+    if (threadInBlock < 16) ReduceError(gi, 16);
+    groupBarrier();
+    if (threadInBlock < 8) ReduceError(gi, 8);
+    groupBarrier();
+    if (threadInBlock < 4) ReduceError(gi, 4);
+    groupBarrier();
+    if (threadInBlock < 2) ReduceError(gi, 2);
+    groupBarrier();
+    if (threadInBlock < 1) {
+        ReduceError(gi, 1);
+        uvec4 prev = inBuf[blockID];
+        if (uintBitsToFloat(prev.x) > sh[gi].Error)
+            outBuf[blockID] = uvec4(floatBitsToUint(sh[gi].Error), sh[gi].BestMode, sh[gi].BestPartition, 0u);
+        else
+            outBuf[blockID] = prev;
+    }
+}

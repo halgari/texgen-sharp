@@ -1,0 +1,181 @@
+// BC1/BC2/BC3/BC4/BC5 encoder (GLSL port of the former ILGPU BcnEncoder kernel, itself a
+// port of texconv-js bcn.wgsl). One thread per 4x4 block; endpoints from the block's
+// bounding box with a small inset, indices nearest-palette. Palettes match the D3D decode.
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params
+{
+    int Width;
+    int Height;
+    int NumBlockX;
+    int NumTotalBlocks;
+    int Mode;          // 1..5 = BC1..BC5
+    uint RowStride;    // threads per dispatch row (groups.x * 64)
+} p;
+
+layout(std430, set = 0, binding = 0) readonly buffer Input { uint input_[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Output { uint output_[]; };
+
+vec4 loadTexel(int bx, int by, int px, int py)
+{
+    int x = min(bx * 4 + px, p.Width - 1);
+    int y = min(by * 4 + py, p.Height - 1);
+    uint t = input_[y * p.Width + x];
+    return vec4(float(t & 0xFFu), float((t >> 8) & 0xFFu), float((t >> 16) & 0xFFu), float(t >> 24));
+}
+
+uint to565(vec3 c)
+{
+    uint r = uint(roundEven(clamp(c.x, 0.0, 255.0) / 255.0 * 31.0));
+    uint g = uint(roundEven(clamp(c.y, 0.0, 255.0) / 255.0 * 63.0));
+    uint b = uint(roundEven(clamp(c.z, 0.0, 255.0) / 255.0 * 31.0));
+    return (r << 11) | (g << 5) | b;
+}
+
+vec3 expand565(uint w)
+{
+    uint r = (w >> 11) & 31u, g = (w >> 5) & 63u, b = w & 31u;
+    return vec3(float((r << 3) | (r >> 2)), float((g << 2) | (g >> 4)), float((b << 3) | (b >> 2)));
+}
+
+// x = c0 | c1 << 16, y = 2-bit indices
+uvec2 encodeBC1Color(int bx, int by)
+{
+    vec3 mn = vec3(255.0);
+    vec3 mx = vec3(0.0);
+    for (int i = 0; i < 16; i++)
+    {
+        vec3 c = loadTexel(bx, by, i & 3, i >> 2).xyz;
+        mn = min(mn, c);
+        mx = max(mx, c);
+    }
+    vec3 inset = (mx - mn) / 16.0;
+    mn = min(mn + inset, vec3(255.0));
+    mx = max(mx - inset, vec3(0.0));
+
+    uint c0 = to565(mx), c1 = to565(mn);
+    vec3 e0 = expand565(c0);
+    vec3 e1 = expand565(c1);
+    if (c0 < c1)
+    {
+        uint t = c0; c0 = c1; c1 = t;
+        vec3 te = e0; e0 = e1; e1 = te;
+    }
+    vec3 p2 = (2.0 * e0 + e1) / 3.0;
+    vec3 p3 = (e0 + 2.0 * e1) / 3.0;
+
+    uint indices = 0u;
+    for (int i = 0; i < 16; i++)
+    {
+        vec3 c = loadTexel(bx, by, i & 3, i >> 2).xyz;
+        uint best = 0u;
+        vec3 d = c - e0;
+        float bestd = dot(d, d);
+        d = c - e1;
+        float dist = dot(d, d);
+        if (dist < bestd) { bestd = dist; best = 1u; }
+        d = c - p2;
+        dist = dot(d, d);
+        if (dist < bestd) { bestd = dist; best = 2u; }
+        d = c - p3;
+        dist = dot(d, d);
+        if (dist < bestd) best = 3u;
+        indices |= best << (i * 2);
+    }
+    return uvec2(c0 | (c1 << 16), indices);
+}
+
+// OR a value of up to 3 bits into a 64-bit (lo, hi) pair at bit position pos.
+void orBits(inout uvec2 v, uint value, int pos)
+{
+    if (pos < 32)
+    {
+        v.x |= value << pos;
+        if (pos > 29) v.y |= value >> (32 - pos);
+    }
+    else
+    {
+        v.y |= value << (pos - 32);
+    }
+}
+
+uvec2 encodeBC4(int bx, int by, int channel)
+{
+    float mn = 255.0, mx = 0.0;
+    for (int i = 0; i < 16; i++)
+    {
+        float v = loadTexel(bx, by, i & 3, i >> 2)[channel];
+        mn = min(mn, v);
+        mx = max(mx, v);
+    }
+    uint r0 = uint(roundEven(mx));
+    uint r1 = uint(roundEven(mn));
+
+    uvec2 block = uvec2(r0 | (r1 << 8), 0u);
+    for (int i = 0; i < 16; i++)
+    {
+        float v = loadTexel(bx, by, i & 3, i >> 2)[channel];
+        uint best = 0u;
+        float bestd = 1e30;
+        for (uint k = 0u; k < 8u; k++)
+        {
+            float pal = k == 0u ? float(r0) : k == 1u ? float(r1)
+                : (float(r0) * float(8u - k) + float(r1) * float(k - 1u)) / 7.0;
+            float d = abs(pal - v);
+            if (d < bestd) { bestd = d; best = k; }
+        }
+        orBits(block, best, 16 + i * 3);
+    }
+    return block;
+}
+
+uvec2 encodeBC2Alpha(int bx, int by)
+{
+    uvec2 block = uvec2(0u);
+    for (int i = 0; i < 16; i++)
+    {
+        float a = loadTexel(bx, by, i & 3, i >> 2).w;
+        uint a4 = uint(roundEven(clamp(a, 0.0, 255.0) / 255.0 * 15.0));
+        if (i < 8) block.x |= a4 << (i * 4);
+        else block.y |= a4 << ((i - 8) * 4);
+    }
+    return block;
+}
+
+void store(uint word, uvec2 v)
+{
+    output_[word] = v.x;
+    output_[word + 1u] = v.y;
+}
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.y * p.RowStride + gl_GlobalInvocationID.x;
+    if (id >= uint(p.NumTotalBlocks)) return;
+    int blockID = int(id);
+    int bx = blockID % p.NumBlockX;
+    int by = blockID / p.NumBlockX;
+    uint b = id;
+    switch (p.Mode)
+    {
+        case 1:
+            store(b * 2u, encodeBC1Color(bx, by));
+            break;
+        case 2:
+            store(b * 4u, encodeBC2Alpha(bx, by));
+            store(b * 4u + 2u, encodeBC1Color(bx, by));
+            break;
+        case 3:
+            store(b * 4u, encodeBC4(bx, by, 3));
+            store(b * 4u + 2u, encodeBC1Color(bx, by));
+            break;
+        case 4:
+            store(b * 2u, encodeBC4(bx, by, 0));
+            break;
+        default:
+            store(b * 4u, encodeBC4(bx, by, 0));
+            store(b * 4u + 2u, encodeBC4(bx, by, 1));
+            break;
+    }
+}
