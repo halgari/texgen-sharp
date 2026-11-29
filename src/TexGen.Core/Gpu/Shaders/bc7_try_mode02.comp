@@ -1,0 +1,140 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "bc7_common.glsl"
+
+// Pass 3: modes 0, 2 (3 subsets); one thread per partition, 1 block per group.
+void main()
+{
+    int gi = int(gl_LocalInvocationIndex);
+    uint blockID = p.StartBlockId + gl_WorkGroupID.x;
+    const int threadBase = 0;
+    int tib = gi;
+
+    uint blockY = blockID / p.NumBlockX;
+    uint blockX = blockID - blockY * p.NumBlockX;
+    uint baseX = blockX * 4u, baseY = blockY * 4u;
+
+    if (tib < 16) sh[gi].Pixel = loadPixel(baseX, baseY, tib);
+    syncGroup();
+
+    sh[gi].Error = 0xFFFFFFFFu;
+
+    uint modeId = p.ModeId;
+    uint numPartitions = modeId == 0u ? 16u : 64u;
+
+    if (uint(tib) < numPartitions) {
+        uint part = uint(tib) + 64u;
+        uint bits2 = tbl[uint(OffSectionBit2) + (part - 64u)];
+
+        uvec4 b0lo = uvec4(0xFFFFFFFFu);
+        uvec4 b0hi = uvec4(0u);
+        uvec4 b1lo = uvec4(0xFFFFFFFFu);
+        uvec4 b1hi = uvec4(0u);
+        uvec4 b2lo = uvec4(0xFFFFFFFFu);
+        uvec4 b2hi = uvec4(0u);
+        for (int i = 0; i < 16; i++) {
+            uvec4 pixel = sh[threadBase + i].Pixel;
+            uint subs = (bits2 >> (i * 2)) & 3u;
+            if (subs == 2u) {
+                b2lo = min(b2lo, pixel);
+                b2hi = max(b2hi, pixel);
+            } else if (subs == 1u) {
+                b1lo = min(b1lo, pixel);
+                b1hi = max(b1hi, pixel);
+            } else {
+                b0lo = min(b0lo, pixel);
+                b0hi = max(b0hi, pixel);
+            }
+        }
+
+        uint maxP = modeId == 0u ? 4u : 1u;
+        uint stepSelector = modeId == 2u ? 2u : 1u;
+        uint finalP0 = 0u, finalP1 = 0u, finalP2 = 0u;
+        uint errs0 = 0xFFFFFFFFu, errs1 = 0xFFFFFFFFu, errs2 = 0xFFFFFFFFu;
+        int fix1 = int(tbl[uint(OffFixUp) + part * 2u]);
+        int fix2 = int(tbl[uint(OffFixUp) + (part * 2u + 1u)]);
+
+        for (uint pv = 0u; pv < maxP; pv++) {
+            uvec4 e0lo = b0lo;
+            uvec4 e0hi = b0hi;
+            uvec4 e1lo = b1lo;
+            uvec4 e1hi = b1hi;
+            uvec4 e2lo = b2lo;
+            uvec4 e2hi = b2hi;
+
+            uint pLo = pv & 1u, pHi = (pv >> 1) & 1u; // ignored by mode 2
+            compressEndpoint(modeId, e0lo, pLo);
+            compressEndpoint(modeId, e0hi, pHi);
+            compressEndpoint(modeId, e1lo, pLo);
+            compressEndpoint(modeId, e1hi, pHi);
+            compressEndpoint(modeId, e2lo, pLo);
+            compressEndpoint(modeId, e2hi, pHi);
+
+            ivec4 span0 = ivec4(e0hi) - ivec4(e0lo);
+            ivec4 span1 = ivec4(e1hi) - ivec4(e1lo);
+            ivec4 span2 = ivec4(e2hi) - ivec4(e2lo);
+            span0.w = 0;
+            span1.w = 0;
+            span2.w = 0;
+            int sns0 = dot4i(span0, span0), sns1 = dot4i(span1, span1), sns2 = dot4i(span2, span2);
+
+            if (shouldSwap(sns0, dot4i(span0, ivec4(sh[threadBase].Pixel) - ivec4(e0lo)))) {
+                span0 = -span0;
+                uvec4 t = e0lo; e0lo = e0hi; e0hi = t;
+            }
+            if (shouldSwap(sns1, dot4i(span1, ivec4(sh[threadBase + fix1].Pixel) - ivec4(e1lo)))) {
+                span1 = -span1;
+                uvec4 t = e1lo; e1lo = e1hi; e1hi = t;
+            }
+            if (shouldSwap(sns2, dot4i(span2, ivec4(sh[threadBase + fix2].Pixel) - ivec4(e2lo)))) {
+                span2 = -span2;
+                uvec4 t = e2lo; e2lo = e2hi; e2hi = t;
+            }
+
+            uint pErr0 = 0u, pErr1 = 0u, pErr2 = 0u;
+            for (int i = 0; i < 16; i++) {
+                uvec4 pixel = sh[threadBase + i].Pixel;
+                uint subs = (bits2 >> (i * 2)) & 3u;
+                ivec4 span = subs == 2u ? span2 : (subs == 1u ? span1 : span0);
+                uvec4 lo = subs == 2u ? e2lo : (subs == 1u ? e1lo : e0lo);
+                uvec4 hi = subs == 2u ? e2hi : (subs == 1u ? e1hi : e0hi);
+                int sns = subs == 2u ? sns2 : (subs == 1u ? sns1 : sns0);
+
+                uint ci = stepIndex(sns, dot4i(span, ivec4(pixel) - ivec4(lo)), stepSelector);
+                uvec4 pixelR = interp(lo, hi, tbl[uint(OffAWeight) + (stepSelector * 16u + ci)]);
+                pixelR.w = 255u;
+
+                uint pe = computeError(absDiff(pixelR, pixel), p.AlphaWeight);
+                if (subs == 2u) pErr2 += pe;
+                else if (subs == 1u) pErr1 += pe;
+                else pErr0 += pe;
+            }
+
+            if (pErr0 < errs0) { errs0 = pErr0; finalP0 = pv; }
+            if (pErr1 < errs1) { errs1 = pErr1; finalP1 = pv; }
+            if (pErr2 < errs2) { errs2 = pErr2; finalP2 = pv; }
+        }
+
+        sh[gi].Error = errs0 + errs1 + errs2;
+        sh[gi].Part = part;
+        sh[gi].Rotation = (finalP2 << 4) | (finalP1 << 2) | finalP0;
+    }
+    syncGroup();
+
+    for (int step = 32; step >= 1; step >>= 1) {
+        if (tib < step && sh[gi].Error > sh[gi + step].Error) {
+            sh[gi].Error = sh[gi + step].Error;
+            sh[gi].Part = sh[gi + step].Part;
+            sh[gi].Rotation = sh[gi + step].Rotation;
+        }
+        syncGroup();
+    }
+
+    if (tib < 1) {
+        uvec4 prev = inBuf[blockID];
+        outBuf[blockID] = prev.x > sh[gi].Error
+            ? uvec4(sh[gi].Error, modeId, sh[gi].Part, sh[gi].Rotation)
+            : prev;
+    }
+}

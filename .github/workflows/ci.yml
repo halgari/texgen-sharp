@@ -13,12 +13,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    # Hosted runners have no GPU: the same kernels run on ILGPU's CPU accelerator,
-    # and compression uses the DirectXTex CPU codec at the runner's native SIMD level
-    # (AVX2/AVX-512 on x64, NEON on the Apple Silicon macOS runner).
+    # Hosted runners have no GPU. Linux runs the Vulkan tests on lavapipe (Mesa's software
+    # driver); Windows and macOS have no Vulkan device, so those tests skip and the CPU
+    # pipeline is what gets tested, at the runner's native SIMD level.
     runs-on: ${{ matrix.os }}
     env:
-      TEXGEN_BACKEND: cpu
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       DOTNET_NOLOGO: 1
     steps:
@@ -26,5 +25,13 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
+      - name: Install lavapipe and the shader tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 glslc spirv-tools
+      - name: Check that the shaders compile
+        if: runner.os == 'Linux'
+        run: src/TexGen.Core/Gpu/Shaders/compile.sh
       - run: dotnet build -c Release
       - run: dotnet test -c Release --no-build --logger "console;verbosity=normal"

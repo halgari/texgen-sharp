@@ -40,8 +40,8 @@ public sealed record ParsedCommand
     /// <summary>-timing: report per-file processing time.</summary>
     public bool Timing { get; init; }
     /// <summary>-gpu N: GPU adapter index.</summary>
-    public int GpuAdapter { get; init; }
-    /// <summary>-nogpu: run all kernels on the ILGPU CPU accelerator.</summary>
+    public int? GpuAdapter { get; init; }
+    /// <summary>-nogpu: do the whole conversion on the CPU.</summary>
     public bool NoGpu { get; init; }
     /// <summary>-dx10 / -dx9: DDS header preference (texgen always writes DX10).</summary>
     public bool Dx9 { get; init; }
@@ -77,7 +77,7 @@ public static class TexconvArgs
         var warnings = new List<string>();
         bool srgbOut = false, recursive = false, overwrite = false, noLogo = false, timing = false, noGpu = false, dx9 = false;
         string? fileList = null;
-        int gpuAdapter = 0;
+        int? gpuAdapter = null;
 
         // Parse a numeric flag value, warning (and returning null) on a missing or
         // non-numeric argument so it doesn't silently become garbage.

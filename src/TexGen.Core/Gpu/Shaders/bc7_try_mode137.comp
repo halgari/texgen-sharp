@@ -1,0 +1,123 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "bc7_common.glsl"
+
+// Pass 2: modes 1, 3, 7 (2 subsets); one thread per partition, 1 block per group.
+void main()
+{
+    int gi = int(gl_LocalInvocationIndex);
+    uint blockID = p.StartBlockId + gl_WorkGroupID.x;
+    const int threadBase = 0;
+    int tib = gi;
+
+    uint blockY = blockID / p.NumBlockX;
+    uint blockX = blockID - blockY * p.NumBlockX;
+    uint baseX = blockX * 4u, baseY = blockY * 4u;
+
+    if (tib < 16) sh[gi].Pixel = loadPixel(baseX, baseY, tib);
+    syncGroup();
+
+    uint modeId = p.ModeId;
+    uint part = uint(tib);
+    uint bits = tbl[uint(OffSectionBit) + part];
+
+    uvec4 b0lo = uvec4(0xFFFFFFFFu);
+    uvec4 b0hi = uvec4(0u);
+    uvec4 b1lo = uvec4(0xFFFFFFFFu);
+    uvec4 b1hi = uvec4(0u);
+    for (int i = 0; i < 16; i++) {
+        uvec4 pixel = sh[threadBase + i].Pixel;
+        if (((bits >> i) & 1u) == 1u) {
+            b1lo = min(b1lo, pixel);
+            b1hi = max(b1hi, pixel);
+        } else {
+            b0lo = min(b0lo, pixel);
+            b0hi = max(b0hi, pixel);
+        }
+    }
+
+    uint maxP = modeId == 1u ? 2u : 4u;
+    uint stepSelector = modeId != 1u ? 2u : 1u;
+    uint finalP0 = 0u, finalP1 = 0u;
+    uint errs0 = 0xFFFFFFFFu, errs1 = 0xFFFFFFFFu;
+    uint fix1 = tbl[uint(OffFixUp) + part * 2u];
+
+    for (uint pv = 0u; pv < maxP; pv++) {
+        uvec4 e0lo = b0lo;
+        uvec4 e0hi = b0hi;
+        uvec4 e1lo = b1lo;
+        uvec4 e1hi = b1hi;
+
+        // Mode 1 has one shared p-bit per subset; modes 3/7 one per endpoint.
+        uint pLo = modeId == 1u ? pv : (pv & 1u);
+        uint pHi = modeId == 1u ? pv : ((pv >> 1) & 1u);
+        compressEndpoint(modeId, e0lo, pLo);
+        compressEndpoint(modeId, e0hi, pHi);
+        compressEndpoint(modeId, e1lo, pLo);
+        compressEndpoint(modeId, e1hi, pHi);
+
+        ivec4 span0 = ivec4(e0hi) - ivec4(e0lo);
+        ivec4 span1 = ivec4(e1hi) - ivec4(e1lo);
+        if (modeId != 7u) {
+            span0.w = 0;
+            span1.w = 0;
+        }
+        int sns0 = dot4i(span0, span0);
+        int sns1 = dot4i(span1, span1);
+
+        if (shouldSwap(sns0, dot4i(span0, ivec4(sh[threadBase].Pixel) - ivec4(e0lo)))) {
+            span0 = -span0;
+            uvec4 t = e0lo; e0lo = e0hi; e0hi = t;
+        }
+        if (shouldSwap(sns1, dot4i(span1, ivec4(sh[threadBase + int(fix1)].Pixel) - ivec4(e1lo)))) {
+            span1 = -span1;
+            uvec4 t = e1lo; e1lo = e1hi; e1hi = t;
+        }
+
+        uint pErr0 = 0u, pErr1 = 0u;
+        for (int i = 0; i < 16; i++) {
+            uvec4 pixel = sh[threadBase + i].Pixel;
+            uint subs = (bits >> i) & 1u;
+            uvec4 pixelR;
+            if (subs == 1u) {
+                uint ci = stepIndex(sns1, dot4i(span1, ivec4(pixel) - ivec4(e1lo)), stepSelector);
+                pixelR = interp(e1lo, e1hi, tbl[uint(OffAWeight) + (stepSelector * 16u + ci)]);
+            } else {
+                uint ci = stepIndex(sns0, dot4i(span0, ivec4(pixel) - ivec4(e0lo)), stepSelector);
+                pixelR = interp(e0lo, e0hi, tbl[uint(OffAWeight) + (stepSelector * 16u + ci)]);
+            }
+            if (modeId != 7u) pixelR.w = 255u;
+
+            uint pe = computeError(absDiff(pixelR, pixel), p.AlphaWeight);
+            if (subs == 1u) pErr1 += pe;
+            else pErr0 += pe;
+        }
+
+        if (pErr0 < errs0) { errs0 = pErr0; finalP0 = pv; }
+        if (pErr1 < errs1) { errs1 = pErr1; finalP1 = pv; }
+    }
+
+    sh[gi].Error = errs0 + errs1;
+    sh[gi].Mode = modeId;
+    sh[gi].Part = part;
+    sh[gi].Rotation = modeId == 1u ? ((finalP1 << 1) | finalP0) : ((finalP1 << 2) | finalP0);
+    syncGroup();
+
+    for (int step = 32; step >= 1; step >>= 1) {
+        if (tib < step && sh[gi].Error > sh[gi + step].Error) {
+            sh[gi].Error = sh[gi + step].Error;
+            sh[gi].Mode = sh[gi + step].Mode;
+            sh[gi].Part = sh[gi + step].Part;
+            sh[gi].Rotation = sh[gi + step].Rotation;
+        }
+        syncGroup();
+    }
+
+    if (tib < 1) {
+        uvec4 prev = inBuf[blockID];
+        outBuf[blockID] = prev.x > sh[gi].Error
+            ? uvec4(sh[gi].Error, sh[gi].Mode, sh[gi].Part, sh[gi].Rotation)
+            : prev;
+    }
+}

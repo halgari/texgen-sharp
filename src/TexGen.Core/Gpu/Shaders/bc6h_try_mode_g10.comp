@@ -1,0 +1,99 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Pass 1: TryModeG10 - probe modes 11..14 (single region), 4 blocks per group.
+// Port of Bc6hEncoder.TryModeG10Kernel.
+
+layout(local_size_x = 64) in;
+
+#include "bc6h_common.glsl"
+
+void main() {
+    int gi = int(gl_LocalInvocationIndex);
+    const int maxUsedThread = 16;
+    const int blockInGroupCount = 4; // ThreadGroupSize / maxUsedThread
+    int blockInGroup = gi / maxUsedThread;
+    uint blockID = p.StartBlockId + uint(int(gl_WorkGroupID.x) * blockInGroupCount + blockInGroup);
+    int threadBase = blockInGroup * maxUsedThread;
+    int threadInBlock = gi - threadBase;
+    uint format = p.Format;
+
+    if (threadInBlock < 16) {
+        vec3 px = LoadPixel(blockID, uint(threadInBlock));
+        sh[gi].Pixel = px;
+        vec3 hr = HalfRound(px);
+        sh[gi].PixelHr = hr;
+        float lum = Lum(hr);
+        sh[gi].PixelLum = lum;
+        ivec3 ph = StartQuantizeV(px, format);
+        sh[gi].PixelPh = ph;
+
+        sh[gi].EndPointLow = ph;
+        sh[gi].EndPointHigh = ph;
+        sh[gi].EndPointLumLow = lum;
+        sh[gi].EndPointLumHigh = lum;
+    }
+    groupBarrier();
+
+    if (threadInBlock < 8) ReduceEndpoints(gi, 8);
+    groupBarrier();
+    if (threadInBlock < 4) ReduceEndpoints(gi, 4);
+    groupBarrier();
+    if (threadInBlock < 2) ReduceEndpoints(gi, 2);
+    groupBarrier();
+    if (threadInBlock < 1) ReduceEndpoints(gi, 1);
+    groupBarrier();
+
+    // ergod mode_type 11:14
+    if (threadInBlock == 0) {
+        Ep ep = Ep(sh[threadBase].EndPointLow, sh[threadBase].EndPointHigh);
+        ep = OrderEndpoints(ep, sh[threadBase].PixelPh);
+        sh[gi].EndPointLow = ep.Lo;
+        sh[gi].EndPointHigh = ep.Hi;
+    }
+    groupBarrier();
+
+    if (threadInBlock < 4) {
+        Ep endPoint = Ep(sh[threadBase].EndPointLow, sh[threadBase].EndPointHigh);
+        vec3 span = ToF(endPoint.Hi - endPoint.Lo);
+        float spanNormSqr = Dot3(span, span);
+
+        uint mode = uint(threadInBlock) + 10u;
+        uint precX = TbPrec(mode * 4u);
+        Ep q = QuantizeEp(endPoint, precX, format);
+        if (TbTransformed(mode) != 0u) q.Hi = q.Hi - q.Lo;
+
+        int bad;
+        q = FinishQuantize0(q, mode, bad);
+        q = StartUnquantizeOne(q, mode, format);
+        q = UnquantizeEp(q, precX, format);
+
+        float error = 0.0;
+        for (int j = 0; j < 16; j++) {
+            float dotProduct = Dot3(span, ToF(sh[threadBase + j].PixelPh - endPoint.Lo));
+            uint index = ProjectIndex(spanNormSqr, dotProduct, true);
+            vec3 r = PaletteColor(q.Lo, q.Hi, TbWeight4(index), format) - sh[threadBase + j].PixelHr;
+            error += Dot3(r, r);
+        }
+        if (bad != 0) error = 1e20;
+
+        sh[gi].Error = error;
+        sh[gi].BestMode = mode + 1u; // candidateModeFlag
+    }
+    groupBarrier();
+
+    if (threadInBlock < 2) {
+        if (sh[gi].Error > sh[gi + 2].Error) {
+            sh[gi].Error = sh[gi + 2].Error;
+            sh[gi].BestMode = sh[gi + 2].BestMode;
+        }
+    }
+    groupBarrier();
+    if (threadInBlock < 1) {
+        if (sh[gi].Error > sh[gi + 1].Error) {
+            sh[gi].Error = sh[gi + 1].Error;
+            sh[gi].BestMode = sh[gi + 1].BestMode;
+        }
+        outBuf[blockID] = uvec4(floatBitsToUint(sh[gi].Error), sh[gi].BestMode, 0u, 0u);
+    }
+}

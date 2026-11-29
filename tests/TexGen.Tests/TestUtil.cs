@@ -106,26 +106,47 @@ public static class TestImages
 }
 
 /// <summary>
-/// One GPU device shared by all GPU tests. Uses the best available backend; set
-/// TEXGEN_BACKEND=cpu to run the same tests on the ILGPU CPU accelerator.
+/// One Vulkan device shared by all GPU tests: the best adapter, software ones (lavapipe)
+/// included. Set TEXGEN_ADAPTER=N to pick another (GpuDevice.ListAdapters order), or
+/// TEXGEN_BACKEND=cpu to skip the GPU tests.
 /// </summary>
 public sealed class GpuFixture : IDisposable
 {
-    public GpuDevice Device { get; }
+    private readonly GpuDevice? _device;
+
+    public GpuDevice Device => _device ?? throw new InvalidOperationException("no Vulkan device; use [GpuFact]");
 
     public GpuFixture()
     {
-        var backend = Environment.GetEnvironmentVariable("TEXGEN_BACKEND")?.ToLowerInvariant() switch
-        {
-            "cpu" => GpuBackend.Cpu,
-            "cuda" => GpuBackend.Cuda,
-            "opencl" => GpuBackend.OpenCL,
-            _ => GpuBackend.Auto,
-        };
-        Device = GpuDevice.Create(backend);
+        if (Available) _device = GpuDevice.Create(GpuBackend.Vulkan, Adapter);
     }
 
-    public void Dispose() => Device.Dispose();
+    private static int? Adapter =>
+        int.TryParse(Environment.GetEnvironmentVariable("TEXGEN_ADAPTER"), out int i) ? i : null;
+
+    public static bool Available { get; } =
+        Environment.GetEnvironmentVariable("TEXGEN_BACKEND")?.ToLowerInvariant() != "cpu"
+        && GpuDevice.ListAdapters().Count > 0;
+
+    public void Dispose() => _device?.Dispose();
+}
+
+/// <summary>A fact that needs a Vulkan device.</summary>
+public sealed class GpuFactAttribute : FactAttribute
+{
+    public GpuFactAttribute()
+    {
+        if (!GpuFixture.Available) Skip = "no Vulkan device";
+    }
+}
+
+/// <summary>A theory that needs a Vulkan device.</summary>
+public sealed class GpuTheoryAttribute : TheoryAttribute
+{
+    public GpuTheoryAttribute()
+    {
+        if (!GpuFixture.Available) Skip = "no Vulkan device";
+    }
 }
 
 [CollectionDefinition("gpu")]

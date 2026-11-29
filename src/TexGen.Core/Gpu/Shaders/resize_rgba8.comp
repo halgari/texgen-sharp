@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "resize_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+float srgbToLinear(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float linearToSrgb(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+
+void main()
+{
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= uint(p.DstW) || y >= uint(p.DstH)) return;
+    uint x0, x1, y0, y1;
+    footprint(x, y, x0, x1, y0, y1);
+    vec4 acc = vec4(0.0);
+    for (uint sy = y0; sy < y1; sy++)
+    {
+        for (uint sx = x0; sx < x1; sx++)
+        {
+            uint t = src[sy * uint(p.SrcW) + sx];
+            vec4 c = vec4(float(t & 0xFFu), float((t >> 8) & 0xFFu), float((t >> 16) & 0xFFu), float(t >> 24)) / 255.0;
+            if (p.Srgb != 0)
+            {
+                c.x = srgbToLinear(c.x);
+                c.y = srgbToLinear(c.y);
+                c.z = srgbToLinear(c.z);
+            }
+            acc += c;
+        }
+    }
+    vec4 c = acc / float((x1 - x0) * (y1 - y0));
+    if (p.Srgb != 0)
+    {
+        c.x = linearToSrgb(c.x);
+        c.y = linearToSrgb(c.y);
+        c.z = linearToSrgb(c.z);
+    }
+    uvec4 q = uvec4(roundEven(clamp(c, 0.0, 1.0) * 255.0));
+    dst[y * uint(p.DstW) + x] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}

@@ -8,10 +8,15 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="ILGPU" Version="1.5.3" />
-    <PackageReference Include="ILGPU.Algorithms" Version="1.5.3" />
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.23.0" />
+    <PackageReference Include="Silk.NET.Vulkan.Extensions.KHR" Version="2.23.0" />
     <PackageReference Include="SkiaSharp" Version="4.152.1" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.152.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Compiled by Gpu/Shaders/compile.sh; checked in so a build needs no shader compiler. -->
+    <EmbeddedResource Include="Gpu\Shaders\spv\*.spv" LogicalName="TexGen.Shaders.%(Filename).spv" />
   </ItemGroup>
 
   <ItemGroup>
